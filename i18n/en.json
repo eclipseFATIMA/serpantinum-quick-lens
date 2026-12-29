@@ -1,6 +1,6 @@
 {
   "name": "Quick Lens",
-  "description": "Circle to search, Live Text OCR, and local QR scanner for Wayland with a movable Google Lens popup. Local clipboard mode by default; optional auto-upload uses tmpfiles.org (60-minute expiry).",
+  "description": "Circle to search, Live Text OCR, and local QR scanner for Wayland with a movable Google Lens popup. Inserts crops directly into visual search locally by default (no third-party host); optional URL upload uses tmpfiles.org (60-minute expiry).",
   "menu": {
     "circleSearch": "Circle to search",
     "grabText": "Grab screen text (OCR)",
@@ -22,6 +22,7 @@
     "searchText": "Search text",
     "qr": "Scan QR",
     "copy": "Copy",
+    "translate": "Translate",
     "search": "Search",
     "openLink": "Open link"
   },
@@ -34,7 +35,8 @@
   "status": {
     "processing": "Processing selection...",
     "readingText": "Reading text...",
-    "openingLens": "Opening visual search..."
+    "openingLens": "Opening visual search...",
+    "translating": "Translating..."
   },
   "tooltip": {
     "idle": "Circle to Search — click to start, right-click for history"
@@ -56,19 +58,33 @@
     "noZbar": "zbarimg (zbar) is not installed.",
     "emptyOcr": "No text found in the selected area.",
     "noQr": "No QR code found in the selected area.",
+    "noNetwork": "Network permission is required to translate text.",
+    "translateFailed": "Could not translate text.",
     "failed": "Recognition failed."
   },
   "settings": {
+    "openHotkey": "Open shortcut",
+    "openHotkeyDesc": "Click to record a key or combination that opens Quick Lens anywhere.",
+    "hotkeyNone": "Not set",
+    "hotkeyPress": "Press keys…",
+    "hotkeyRecordingHint": "Press any key or combination (e.g. Super+Shift+S, F9). Press Esc to cancel.",
+    "hotkeySaved": "Shortcut applied",
+    "hotkeyCleared": "Shortcut removed",
+    "hotkeyFailed": "Could not update compositor keybinds.",
+    "hotkeyManual": "Bind this command in your compositor config:",
     "selectionMode": "Selection style",
     "selectionModeDesc": "Use the interactive Circle to Search overlay with Live Text or classic grim + slurp rectangle selection.",
     "modeCircle": "Circle to Search overlay",
     "modeSlurp": "Classic slurp rectangle",
     "ocrLang": "OCR language",
     "ocrLangDesc": "Tesseract language code(s), e.g. eng, rus, or eng+rus.",
+    "translateTarget": "Translation language",
+    "translateTargetDesc": "Target language for one-click inline text translation (Auto flips between Russian and English).",
+    "translateAuto": "Auto (RU ↔ EN)",
     "visualEngine": "Visual search engine",
     "visualEngineDesc": "Search engine opened for circled images.",
     "visualUpload": "Temporary auto-upload (tmpfiles.org)",
-    "visualUploadDesc": "Off by default (copies image locally for Ctrl+V). When enabled, uploads non-QR crops to tmpfiles.org (auto-deleted after 60 minutes) so visual matches open immediately.",
+    "visualUploadDesc": "Off by default (passes the image directly into the floating Lens window locally without third-party hosting). Enable to upload non-QR crops via tmpfiles.org (auto-deleted after 60 minutes) for non-Chromium browsers.",
     "textSearchEngine": "Text search engine",
     "textSearchEngineDesc": "Search engine used for text queries.",
     "autoOpenQr": "Auto-open QR links",
