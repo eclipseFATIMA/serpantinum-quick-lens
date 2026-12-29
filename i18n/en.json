@@ -1,6 +1,6 @@
 {
   "name": "Quick Lens",
-  "description": "Circle to search, Live Text OCR, and local QR scanner for Wayland with a movable Google Lens popup. Inserts crops directly into visual search locally by default (no third-party host); optional URL upload uses tmpfiles.org (60-minute expiry).",
+  "description": "Circle to search, Live Text OCR, inline translation (translate.googleapis.com with api.mymemory.translated.net fallback), and local QR scanner for Wayland. Inserts crops locally by default; optional URL upload uses tmpfiles.org (60-minute expiry).",
   "menu": {
     "circleSearch": "Circle to search",
     "grabText": "Grab screen text (OCR)",
@@ -74,8 +74,8 @@
     "hotkeyManual": "Bind this command in your compositor config:",
     "selectionMode": "Selection style",
     "selectionModeDesc": "Use the interactive Circle to Search overlay with Live Text or classic grim + slurp rectangle selection.",
-    "modeCircle": "Circle to Search overlay",
-    "modeSlurp": "Classic slurp rectangle",
+    "modeCircle": "Circle to Search",
+    "modeSlurp": "Slurp rectangle",
     "ocrLang": "OCR language",
     "ocrLangDesc": "Tesseract language code(s), e.g. eng, rus, or eng+rus.",
     "translateTarget": "Translation language",

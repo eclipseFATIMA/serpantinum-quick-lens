@@ -1,6 +1,6 @@
 {
   "name": "Quick Lens",
-  "description": "Поиск обводкой (Circle to Search), выделение текста прямо на экране (OCR) и локальный сканер QR для Wayland. По умолчанию вставляет изображение в поиск локально без сторонних хостингов; опциональная автозагрузка по ссылке использует tmpfiles.org (60 мин).",
+  "description": "Поиск обводкой (Circle to Search), выделение текста (OCR), встроенный перевод (translate.googleapis.com с фоллбэком api.mymemory.translated.net) и локальный QR-сканер для Wayland. По умолчанию вставляет картинки локально; опциональная загрузка использует tmpfiles.org (60 мин).",
   "menu": {
     "circleSearch": "Обвести для поиска",
     "grabText": "Распознать текст (OCR)",
@@ -74,8 +74,8 @@
     "hotkeyManual": "Назначьте эту команду в конфиге композитора:",
     "selectionMode": "Способ выделения",
     "selectionModeDesc": "Интерактивный оверлей Circle to Search (обводка и выделение текста) или классическая рамка grim + slurp.",
-    "modeCircle": "Оверлей Circle to Search",
-    "modeSlurp": "Классическая рамка slurp",
+    "modeCircle": "Circle to Search",
+    "modeSlurp": "Рамка slurp",
     "ocrLang": "Язык OCR",
     "ocrLangDesc": "Код языка tesseract, например eng, rus или eng+rus.",
     "translateTarget": "Язык перевода",
