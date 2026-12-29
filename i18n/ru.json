@@ -1,0 +1,93 @@
+{
+  "name": "Quick Lens",
+  "description": "Поиск обводкой (Circle to Search), выделение текста прямо на экране (OCR) и сканер QR-кодов для Wayland с компактным окном Google Lens.",
+  "menu": {
+    "circleSearch": "Обвести для поиска",
+    "grabText": "Распознать текст (OCR)",
+    "scanQr": "Сканировать QR-код"
+  },
+  "popup": {
+    "title": "Quick Lens",
+    "subCircle": "Circle to Search · Live Text, QR и Lens",
+    "subSlurp": "Выделение области · OCR, QR и поиск",
+    "ocrLang": "Язык OCR",
+    "history": "Недавние",
+    "clear": "Очистить",
+    "copied": "Скопировано!",
+    "empty": "Обведите объект на экране или дважды кликните по любому тексту, чтобы выделить и скопировать его (Ctrl+C), считать QR-код или увидеть результаты поиска прямо на рабочем столе."
+  },
+  "action": {
+    "ocr": "Текст (OCR)",
+    "visual": "Обвести для поиска",
+    "searchText": "Найти текст",
+    "qr": "QR-код",
+    "copy": "Копировать",
+    "search": "Найти",
+    "openLink": "Открыть ссылку"
+  },
+  "overlay": {
+    "brandTitle": "Экранная лупа",
+    "capsuleHint": "Обведите объект или дважды кликните по тексту...",
+    "capsuleOcr": "Обведите текст для копирования · Esc — выход",
+    "modeOcr": "Текст",
+    "modeQr": "QR",
+    "modeSearchText": "Найти текст",
+    "modeVisual": "По фото",
+    "hintCircle": "Обведите объект для поиска · Двойной клик по тексту для выделения (Ctrl+C) · Esc — закрыть"
+  },
+  "sheet": {
+    "addSearch": "Дополните запрос",
+    "searching": "Поиск...",
+    "imageCopied": "Картинка скопирована",
+    "qrFound": "Найден QR-код",
+    "textFound": "Распознанный текст",
+    "visualMatches": "Визуальные совпадения",
+    "webResults": "Результаты поиска",
+    "noMatches": "Быстрые совпадения не найдены. Нажмите Lens, Yandex или Bing выше, чтобы открыть полный поиск в браузере."
+  },
+  "status": {
+    "processing": "Обработка области...",
+    "readingText": "Распознавание текста...",
+    "openingLens": "Поиск в Google Lens..."
+  },
+  "tooltip": {
+    "idle": "Обвести для поиска — клик: запустить сразу, ПКМ: история"
+  },
+  "notify": {
+    "ocrTitle": "Текст скопирован",
+    "qrTitle": "QR-код скопирован",
+    "searchTitle": "Поиск по тексту",
+    "visualTitle": "Поиск по фото",
+    "visualOpened": "Поиск по фото открыт",
+    "visualPaste": "Картинка скопирована — нажмите Ctrl+V"
+  },
+  "error": {
+    "noExec": "Требуется разрешение на запуск команд.",
+    "noNetwork": "Нет разрешения на сеть. Открываю поиск в браузере.",
+    "captureFailed": "Не удалось сделать снимок экрана.",
+    "noCapture": "Требуются утилиты grim и slurp.",
+    "noTesseract": "Утилита tesseract не установлена.",
+    "noZbar": "Утилита zbarimg (zbar) не установлена.",
+    "emptyOcr": "Текст в выделенной области не найден.",
+    "noQr": "QR-код в выделенной области не найден.",
+    "failed": "Не удалось выполнить распознавание."
+  },
+  "settings": {
+    "selectionMode": "Способ выделения",
+    "selectionModeDesc": "Интерактивный оверлей Circle to Search (обводка, выделение текста двойным кликом и окно результатов) или классическая рамка grim + slurp.",
+    "modeCircle": "Оверлей Circle to Search",
+    "modeSlurp": "Классическая рамка slurp",
+    "ocrLang": "Язык OCR",
+    "ocrLangDesc": "Код языка tesseract, например eng, rus или eng+rus.",
+    "visualEngine": "Поисковик по фото",
+    "visualEngineDesc": "Сервис по умолчанию для открытия полного поиска по фото.",
+    "visualUpload": "Прямая отправка для поиска по фото",
+    "visualUploadDesc": "Загружает обведённый фрагмент на catbox.moe, чтобы сразу открыть результаты в Google Lens, Яндексе или Bing. Выключите для локального режима через буфер обмена (Ctrl+V).",
+    "textSearchEngine": "Поисковик по тексту",
+    "textSearchEngineDesc": "Поисковая система для текстовых запросов.",
+    "autoOpenQr": "Автооткрытие ссылок из QR",
+    "autoOpenQrDesc": "Сразу открывать http(s)-ссылки из QR-кодов в браузере.",
+    "notifyResults": "Показывать уведомления",
+    "notifyResultsDesc": "Уведомлять после копирования текста или сканирования QR-кода."
+  }
+}

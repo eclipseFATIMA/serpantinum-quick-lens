@@ -1,1 +1,93 @@
-{}
+{
+  "name": "Quick Lens",
+  "description": "Circle to search, Live Text OCR, and QR scanner for Wayland with interactive multi-line text selection and a movable Google Lens popup.",
+  "menu": {
+    "circleSearch": "Circle to search",
+    "grabText": "Grab screen text (OCR)",
+    "scanQr": "Scan QR code"
+  },
+  "popup": {
+    "title": "Quick Lens",
+    "subCircle": "Circle to search · Live Text, QR & Lens",
+    "subSlurp": "Region grab · OCR, QR & search",
+    "ocrLang": "OCR language",
+    "history": "Recent captures",
+    "clear": "Clear",
+    "copied": "Copied!",
+    "empty": "Circle anything on screen or double-click any text to highlight and copy (Ctrl+C), scan QR codes, or see instant search results right on your desktop."
+  },
+  "action": {
+    "ocr": "Grab text",
+    "visual": "Circle to search",
+    "searchText": "Search text",
+    "qr": "Scan QR",
+    "copy": "Copy",
+    "search": "Search",
+    "openLink": "Open link"
+  },
+  "overlay": {
+    "brandTitle": "Screen lens",
+    "capsuleHint": "Circle to search or double-click text...",
+    "capsuleOcr": "Circle text to copy · Esc to close",
+    "modeOcr": "Text",
+    "modeQr": "QR",
+    "modeSearchText": "Search text",
+    "modeVisual": "Visual search",
+    "hintCircle": "Circle anything to search · Double-click text to highlight (Ctrl+C) · Esc to close"
+  },
+  "sheet": {
+    "addSearch": "Add to your search",
+    "searching": "Searching...",
+    "imageCopied": "Image copied",
+    "qrFound": "QR code detected",
+    "textFound": "Recognized text",
+    "visualMatches": "Visual matches",
+    "webResults": "Web results",
+    "noMatches": "No instant matches returned. Click Lens, Yandex, or Bing above to view full results in your browser."
+  },
+  "status": {
+    "processing": "Processing selection...",
+    "readingText": "Reading text...",
+    "openingLens": "Searching with Google Lens..."
+  },
+  "tooltip": {
+    "idle": "Circle to Search — click to start, right-click for history"
+  },
+  "notify": {
+    "ocrTitle": "Text copied",
+    "qrTitle": "QR code copied",
+    "searchTitle": "Searching text",
+    "visualTitle": "Visual search",
+    "visualOpened": "Visual search opened",
+    "visualPaste": "Image copied — press Ctrl+V"
+  },
+  "error": {
+    "noExec": "Command execution permission is required.",
+    "noNetwork": "Network permission is disabled. Opening browser search instead.",
+    "captureFailed": "Could not capture screen.",
+    "noCapture": "grim and slurp are required.",
+    "noTesseract": "tesseract is not installed.",
+    "noZbar": "zbarimg (zbar) is not installed.",
+    "emptyOcr": "No text found in the selected area.",
+    "noQr": "No QR code found in the selected area.",
+    "failed": "Recognition failed."
+  },
+  "settings": {
+    "selectionMode": "Selection style",
+    "selectionModeDesc": "Use the interactive Circle to Search overlay (with Live Text and in-desktop results) or classic grim + slurp rectangle selection.",
+    "modeCircle": "Circle to Search overlay",
+    "modeSlurp": "Classic slurp rectangle",
+    "ocrLang": "OCR language",
+    "ocrLangDesc": "Tesseract language code(s), e.g. eng, rus, or eng+rus.",
+    "visualEngine": "Visual search engine",
+    "visualEngineDesc": "Default browser handoff engine when clicking external search.",
+    "visualUpload": "Direct visual search upload",
+    "visualUploadDesc": "Uploads the cropped selection to catbox.moe so Google Lens, Yandex, or Bing can open visual matches immediately. Turn off for local clipboard-only mode.",
+    "textSearchEngine": "Text search engine",
+    "textSearchEngineDesc": "Browser search engine for text queries.",
+    "autoOpenQr": "Auto-open QR links",
+    "autoOpenQrDesc": "Automatically open http(s) URLs decoded from QR codes in your browser.",
+    "notifyResults": "Show notifications",
+    "notifyResultsDesc": "Show a notification after copying text or scanning a QR code."
+  }
+}
