@@ -62,6 +62,8 @@ PluginMain {
     property var _activeActionCallback: null
     property real _activeActionSelCx: -1.0
     property string _activeActionScreen: ""
+    property bool _actionStopping: false
+    property var _pendingActionSpec: null
 
     function _t(key, fallback) {
         return plugin ? plugin.t(key, fallback) : fallback;
@@ -123,12 +125,8 @@ PluginMain {
 
     function copyText(text) {
         var s = String(text || "");
-        if (s === "" || !plugin) return;
-        if (canClipboard) {
-            plugin.clipboard.copy(s);
-        } else if (canExec) {
-            plugin.exec(["wl-copy", "--", s], null);
-        }
+        if (s === "" || !plugin || !canClipboard) return;
+        plugin.clipboard.copy(s);
     }
 
     function _uiLocale() {
@@ -167,11 +165,26 @@ PluginMain {
         _analyzeToken++;
         _activeActionToken = 0;
         _activeActionCallback = null;
+        _pendingActionSpec = null;
         overlayWorking = false;
         if (actionProc.running) {
+            _actionStopping = true;
             actionProc.signal(15);
-            actionProc.running = false;
         }
+    }
+
+    function _startActionSpec(spec) {
+        if (!spec || _unloading) return;
+        activeMode = spec.mode;
+        overlayWorking = true;
+        overlayQrText = "";
+        _activeActionToken = spec.token;
+        _activeActionMode = spec.mode;
+        _activeActionCallback = spec.cb;
+        _activeActionSelCx = spec.selCx;
+        _activeActionScreen = spec.screen;
+        actionProc.command = spec.argv;
+        actionProc.running = true;
     }
 
     function runFloatingLensSelection(screenName, mode, rx, ry, rw, rh, cb) {
@@ -193,16 +206,9 @@ PluginMain {
             return;
         }
 
-        cancelActiveAction();
-        activeMode = m;
-        overlayWorking = true;
-        overlayQrText = "";
         var token = ++_analyzeToken;
-        _activeActionToken = token;
-        _activeActionMode = m;
-        _activeActionCallback = cb || null;
-        _activeActionSelCx = rx + rw * 0.5;
-        _activeActionScreen = String(screenName || "");
+        var selCx = rx + rw * 0.5;
+        var screenStr = String(screenName || "");
 
         var argv;
         if (m === "visual") {
@@ -213,13 +219,14 @@ PluginMain {
                 "--ry", String(ry),
                 "--rw", String(rw),
                 "--rh", String(rh),
-                "--sel-cx", String(_activeActionSelCx),
-                "--screen", _activeActionScreen,
+                "--sel-cx", String(selCx),
+                "--screen", screenStr,
                 "--engine", visualEngine,
                 "--hl", _uiLocale(),
                 "--profile-dir", _cacheDir() + "/lens-profile"
             ];
-            if (visualUpload && canNetwork) argv.push("--allow-upload");
+            if (visualUpload && canNetwork && hasZbar) argv.push("--allow-upload");
+            if (canClipboard) argv.push("--allow-clipboard");
         } else {
             argv = [
                 "python3", _backendPath(), "ocr-crop",
@@ -234,8 +241,29 @@ PluginMain {
             if (_cacheDir() !== "") argv.push("--cache-dir", _cacheDir());
         }
 
-        actionProc.command = argv;
-        actionProc.running = true;
+        var spec = {
+            token: token,
+            mode: m,
+            argv: argv,
+            cb: cb || null,
+            selCx: selCx,
+            screen: screenStr
+        };
+
+        if (actionProc.running) {
+            // Queue the new search and let onExited start it cleanly after the old process stops
+            _activeActionToken = 0;
+            _activeActionCallback = null;
+            _pendingActionSpec = spec;
+            _actionStopping = true;
+            overlayWorking = true;
+            actionProc.signal(15);
+            return;
+        }
+
+        _pendingActionSpec = null;
+        _actionStopping = false;
+        _startActionSpec(spec);
     }
 
     function _handleActionOutput(code, stdout) {
@@ -502,7 +530,8 @@ PluginMain {
             "--slurp"
         ];
         if (_cacheDir() !== "") argv.push("--cache-dir", _cacheDir());
-        if (mode === "visual" && visualUpload && canNetwork) argv.push("--allow-upload");
+        if (mode === "visual" && visualUpload && canNetwork && hasZbar) argv.push("--allow-upload");
+        if (canClipboard) argv.push("--allow-clipboard");
 
         plugin.exec(argv, function(code, stdout) {
             if (_unloading) return;
@@ -600,6 +629,15 @@ PluginMain {
         }
 
         onExited: function(code) {
+            if (root._actionStopping) {
+                root._actionStopping = false;
+                var next = root._pendingActionSpec;
+                root._pendingActionSpec = null;
+                if (next && !root._unloading && next.token === root._analyzeToken) {
+                    root._startActionSpec(next);
+                }
+                return;
+            }
             root._handleActionOutput(code, actionOut.text);
         }
     }

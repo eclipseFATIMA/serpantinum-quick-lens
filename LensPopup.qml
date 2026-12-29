@@ -176,7 +176,7 @@ Popup {
                 }
             }
 
-            // OCR Language selector row (solid surface0)
+            // OCR Language selector row (solid surface0, horizontally scrollable for all installed languages)
             Rectangle {
                 Layout.fillWidth: true
                 implicitHeight: langRow.implicitHeight + plugin.s(14)
@@ -203,40 +203,50 @@ Popup {
                         color: themeObj ? themeObj.subtext0 : "#a6adc8"
                     }
 
-                    Item { Layout.fillWidth: true }
+                    Flickable {
+                        Layout.fillWidth: true
+                        implicitHeight: plugin.s(24)
+                        contentWidth: langChipsRow.implicitWidth
+                        contentHeight: height
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        flickableDirection: Flickable.HorizontalFlick
 
-                    Row {
-                        spacing: plugin.s(4)
+                        Row {
+                            id: langChipsRow
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: plugin.s(4)
 
-                        Repeater {
-                            model: mainObj ? mainObj.availableLangs.slice(0, 5) : ["eng"]
+                            Repeater {
+                                model: mainObj ? mainObj.availableLangs : ["eng"]
 
-                            delegate: Rectangle {
-                                required property string modelData
-                                readonly property bool selected: !!(mainObj && mainObj.ocrLang === modelData)
-                                width: langTxt.implicitWidth + plugin.s(12)
-                                height: plugin.s(22)
-                                radius: plugin.s(6)
-                                color: selected
-                                    ? (themeObj ? themeObj.surface1 : "#45475a")
-                                    : "transparent"
-
-                                PluginText {
-                                    id: langTxt
-                                    anchors.centerIn: parent
-                                    text: Helpers.langLabel(modelData)
-                                    textFormat: Text.PlainText
-                                    font.pixelSize: plugin.s(10)
-                                    font.bold: selected
+                                delegate: Rectangle {
+                                    required property string modelData
+                                    readonly property bool selected: !!(mainObj && mainObj.ocrLang === modelData)
+                                    width: langTxt.implicitWidth + plugin.s(12)
+                                    height: plugin.s(22)
+                                    radius: plugin.s(6)
                                     color: selected
-                                        ? (themeObj ? themeObj.blue : "#89b4fa")
-                                        : (themeObj ? themeObj.subtext0 : "#a6adc8")
-                                }
+                                        ? (themeObj ? themeObj.surface1 : "#45475a")
+                                        : "transparent"
 
-                                MouseArea {
-                                    anchors.fill: parent
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: if (mainObj) mainObj.setOcrLang(modelData)
+                                    PluginText {
+                                        id: langTxt
+                                        anchors.centerIn: parent
+                                        text: Helpers.langLabel(modelData)
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: plugin.s(10)
+                                        font.bold: selected
+                                        color: selected
+                                            ? (themeObj ? themeObj.blue : "#89b4fa")
+                                            : (themeObj ? themeObj.subtext0 : "#a6adc8")
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: if (mainObj) mainObj.setOcrLang(modelData)
+                                    }
                                 }
                             }
                         }

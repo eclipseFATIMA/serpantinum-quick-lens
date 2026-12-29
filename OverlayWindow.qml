@@ -63,6 +63,7 @@ PluginWindow {
     property real liveSelMaxY: 0
 
     property string toastMessage: ""
+    property bool toastIsError: false
     property real introWash: 1.0
     property real loadSweep: 0.0
     property int _focusRetries: 0
@@ -137,8 +138,9 @@ PluginWindow {
         onTriggered: root.toastMessage = ""
     }
 
-    function showToast(msg) {
+    function showToast(msg, isError) {
         toastMessage = msg;
+        toastIsError = !!isError;
         toastTimer.restart();
     }
 
@@ -417,9 +419,9 @@ PluginWindow {
             selH / height,
             function(ok, info) {
                 if (!ok) {
-                    root.showToast(info || "Nothing found");
+                    root.showToast(info || (plugin ? plugin.t("error.failed", "Recognition failed.") : "Recognition failed."), true);
                 } else if (info === "ocr") {
-                    root.showToast(plugin ? plugin.t("popup.copied", "Copied!") : "Copied!");
+                    root.showToast(plugin ? plugin.t("popup.copied", "Copied!") : "Copied!", false);
                 }
             }
         );
@@ -441,7 +443,8 @@ PluginWindow {
         var cur = list.indexOf(mainObj.ocrLang);
         var next = list[(cur + 1) % list.length];
         mainObj.setOcrLang(next);
-        showToast("OCR: " + Helpers.langLabel(next));
+        var lbl = plugin ? plugin.t("popup.ocrLang", "OCR language") : "OCR language";
+        showToast(lbl + ": " + Helpers.langLabel(next), false);
     }
 
     onSeqChanged: {
@@ -924,7 +927,10 @@ PluginWindow {
                 textColor: themeObj ? themeObj.text : "#cdd6f4"
                 onClicked: {
                     if (mainObj && mainObj.availableLangs && mainObj.availableLangs.length > 1) root._cycleOcrLang();
-                    else root.showToast("OCR: " + Helpers.langLabel(mainObj ? mainObj.ocrLang : "eng"));
+                    else {
+                        var lbl = plugin ? plugin.t("popup.ocrLang", "OCR language") : "OCR language";
+                        root.showToast(lbl + ": " + Helpers.langLabel(mainObj ? mainObj.ocrLang : "eng"), false);
+                    }
                 }
             }
         }
@@ -1023,8 +1029,9 @@ PluginWindow {
             visible: root.qrResult !== "" && !root.isWorking && root.hasFrame
             z: 7
             baseColor: themeObj ? themeObj.base : "#1e1e2e"
-            implicitWidth: Math.min(plugin ? plugin.s(420) : 420, qrPillRow.implicitWidth + (plugin ? plugin.s(24) : 24))
+            implicitWidth: qrPillRow.implicitWidth + (plugin ? plugin.s(24) : 24)
             implicitHeight: qrPillRow.implicitHeight + (plugin ? plugin.s(16) : 16)
+            width: Math.min(root.width - (plugin ? plugin.s(32) : 32), implicitWidth)
             x: Math.max(16, Math.min(root.width - width - 16, root.selX + root.selW * 0.5 - width * 0.5))
             y: (root.selY + root.selH + height + 16 < root.height)
                 ? (root.selY + root.selH + 14)
@@ -1032,13 +1039,18 @@ PluginWindow {
 
             RowLayout {
                 id: qrPillRow
-                anchors.centerIn: parent
+                anchors.fill: parent
+                anchors.leftMargin: plugin ? plugin.s(12) : 12
+                anchors.rightMargin: plugin ? plugin.s(12) : 12
+                anchors.topMargin: plugin ? plugin.s(8) : 8
+                anchors.bottomMargin: plugin ? plugin.s(8) : 8
                 spacing: plugin ? plugin.s(8) : 8
 
                 PluginIcon { text: "󰐲"; font.pixelSize: plugin ? plugin.s(16) : 16; color: themeObj ? themeObj.green : "#a6e3a1" }
 
                 PluginText {
-                    Layout.maximumWidth: plugin ? plugin.s(210) : 210
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: plugin ? plugin.s(220) : 220
                     text: root.qrResult
                     textFormat: Text.PlainText
                     font.pixelSize: plugin ? plugin.s(12) : 12
@@ -1084,7 +1096,13 @@ PluginWindow {
                 anchors.centerIn: parent
                 spacing: plugin ? plugin.s(6) : 6
 
-                PluginIcon { text: "󰄬"; font.pixelSize: plugin ? plugin.s(14) : 14; color: themeObj ? themeObj.green : "#a6e3a1" }
+                PluginIcon {
+                    text: root.toastIsError ? "󰀦" : "󰄬"
+                    font.pixelSize: plugin ? plugin.s(14) : 14
+                    color: root.toastIsError
+                        ? (themeObj ? themeObj.red : "#f38ba8")
+                        : (themeObj ? themeObj.green : "#a6e3a1")
+                }
                 PluginText { text: root.toastMessage; textFormat: Text.PlainText; font.pixelSize: plugin ? plugin.s(12) : 12; font.bold: true }
             }
         }

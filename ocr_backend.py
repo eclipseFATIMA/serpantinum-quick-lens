@@ -48,6 +48,35 @@ def read_png_size(path):
     return struct.unpack(">II", header[16:24])
 
 
+def _discover_system_tessdata_dir():
+    """Detect system tessdata path across Arch, Debian, Fedora, openSUSE, and NixOS."""
+    tess = shutil.which("tesseract")
+    if tess:
+        try:
+            res = subprocess.run(
+                [tess, "--list-langs"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=5,
+            )
+            first = (res.stdout or "").splitlines()[0] if (res.stdout or "").splitlines() else ""
+            m = re.search(r'"([^"]+)"', first)
+            if m and os.path.isdir(m.group(1)):
+                return m.group(1)
+        except Exception:
+            pass
+    for candidate in (
+        "/usr/share/tessdata",
+        "/usr/share/tesseract-ocr/5/tessdata",
+        "/usr/share/tesseract-ocr/4.00/tessdata",
+        "/usr/share/tesseract/tessdata",
+    ):
+        if os.path.isdir(candidate):
+            return candidate
+    return ""
+
+
 def get_tessdata_dir(cache_dir=""):
     """Build a merged tessdata dir inside plugin.cacheDir when user ~/.local/share/tessdata exists.
 
@@ -60,19 +89,17 @@ def get_tessdata_dir(cache_dir=""):
         user_files = [f for f in os.listdir(user_dir) if f.endswith(".traineddata")]
     except OSError:
         return ""
-    if not user_files:
+    if not user_files or not cache_dir:
         return ""
 
-    if not cache_dir:
-        return ""
     merged = os.path.join(cache_dir, "tessdata")
     try:
         os.makedirs(merged, exist_ok=True)
     except OSError:
         return ""
 
-    sys_dir = "/usr/share/tessdata"
-    if os.path.isdir(sys_dir):
+    sys_dir = _discover_system_tessdata_dir()
+    if sys_dir and os.path.isdir(sys_dir):
         try:
             for name in os.listdir(sys_dir):
                 if name.endswith(".traineddata") or name in ("configs", "tessconfigs"):
@@ -482,7 +509,7 @@ def upload_tmpfiles_60m(img_path):
     b = "----QLTMP" + uuid.uuid4().hex
     body = (
         f"--{b}\r\n"
-        f'Content-Disposition: form-data; name="file"; filename="q.jpg"\r\n'
+        f'Content-Disposition: form-data; name="file"; filename="image.jpg"\r\n'
         f"Content-Type: image/jpeg\r\n\r\n"
     ).encode("utf-8") + img_bytes + f"\r\n--{b}--\r\n".encode("utf-8")
 
@@ -1145,7 +1172,9 @@ def cmd_lens_popup(args):
             return 1
 
         # Step 1: Check QR code locally FIRST — never upload a circled QR code!
-        qr_text = run_qr(crop_jpg) if shutil.which("zbarimg") else ""
+        # Also refuse auto-upload if zbarimg is missing, so QR codes can never be uploaded unchecked.
+        has_zbar = shutil.which("zbarimg") is not None
+        qr_text = run_qr(crop_jpg) if has_zbar else ""
         if qr_text:
             out_json({
                 "ok": True,
@@ -1155,17 +1184,19 @@ def cmd_lens_popup(args):
             })
             return 0
 
-        # Step 2: Only if NO QR code was found, either upload (opt-in, 60-min expiry) or copy locally
+        # Step 2: Only if zbarimg confirmed NO QR code, either upload (opt-in, 60-min expiry) or copy locally
         hl = "ru" if str(args.hl).lower().startswith("ru") else "en"
-        img_url = upload_tmpfiles_60m(crop_jpg) if args.allow_upload else ""
+        img_url = upload_tmpfiles_60m(crop_jpg) if (args.allow_upload and has_zbar) else ""
         if img_url:
             target_url = _visual_search_url(args.engine, hl, img_url)
             method = "upload"
         else:
-            crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_png)
-            copy_image_to_clipboard(crop_png if os.path.exists(crop_png) else crop_jpg)
+            copied = False
+            if args.allow_clipboard:
+                crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_png)
+                copied = copy_image_to_clipboard(crop_png if os.path.exists(crop_png) else crop_jpg)
             target_url = _visual_search_url(args.engine, hl, "")
-            method = "clipboard"
+            method = "clipboard" if copied else "browser"
 
         sel_cx = args.sel_cx if args.sel_cx >= 0.0 else (args.rx + args.rw * 0.5)
         open_floating_app_window(target_url, args.profile_dir, sel_cx=sel_cx, screen_name=args.screen)
@@ -1280,22 +1311,27 @@ def cmd_process_slurp(args):
             out_json({"ok": True, "kind": args.mode, "text": txt})
             return 0
 
-        # Visual slurp: decode QR locally first before any upload!
-        qval = run_qr(crop_png) if shutil.which("zbarimg") else ""
+        # Visual slurp: decode QR locally first before any upload (never upload without zbarimg!)
+        has_zbar = shutil.which("zbarimg") is not None
+        qval = run_qr(crop_png) if has_zbar else ""
         if qval:
             out_json({"ok": True, "kind": "qr", "text": qval})
             return 0
         hl = "ru" if str(args.hl).lower().startswith("ru") else "en"
-        img_url = upload_tmpfiles_60m(crop_png) if args.allow_upload else ""
+        img_url = upload_tmpfiles_60m(crop_png) if (args.allow_upload and has_zbar) else ""
         if img_url:
             out_json({"ok": True, "kind": "visual", "url": _visual_search_url(args.engine, hl, img_url), "method": "upload"})
             return 0
-        copy_image_to_clipboard(crop_png)
-        out_json({"ok": True, "kind": "visual", "url": _visual_search_url(args.engine, hl, ""), "method": "clipboard"})
+        copied = copy_image_to_clipboard(crop_png) if args.allow_clipboard else False
+        out_json({"ok": True, "kind": "visual", "url": _visual_search_url(args.engine, hl, ""), "method": "clipboard" if copied else "browser"})
         return 0
 
 
 def main():
+    # Ensure TemporaryDirectory cleanup runs even when cancelled via SIGTERM/SIGINT
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -1323,6 +1359,7 @@ def main():
     p_lp.add_argument("--hl", default="en")
     p_lp.add_argument("--profile-dir", default="")
     p_lp.add_argument("--allow-upload", action="store_true")
+    p_lp.add_argument("--allow-clipboard", action="store_true")
 
     p_lh = sub.add_parser("lens-helper")
     p_lh.add_argument("--wm", default="")
@@ -1356,6 +1393,7 @@ def main():
     p_pr.add_argument("--hl", default="en")
     p_pr.add_argument("--slurp", action="store_true")
     p_pr.add_argument("--allow-upload", action="store_true")
+    p_pr.add_argument("--allow-clipboard", action="store_true")
 
     args = parser.parse_args()
     if args.cmd == "langs":
