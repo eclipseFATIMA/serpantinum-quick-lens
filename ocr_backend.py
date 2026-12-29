@@ -8,6 +8,7 @@ Niri, Sway, and Umbriel.
 """
 
 import argparse
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -910,17 +911,42 @@ def _stage_runtime_extension(profile_dir):
         return ""
     if not profile_dir:
         return src_ext
-    dst_ext = os.path.join(profile_dir, "lens_ext_rt")
+
+    # Content-hash the extension files into the staged directory name so Chromium
+    # never serves a stale MV3 Service Worker from ScriptCache after plugin updates.
+    h = hashlib.sha256()
+    files_to_copy = ("manifest.json", "background.js", "content.js")
+    for fname in files_to_copy:
+        sp = os.path.join(src_ext, fname)
+        if os.path.exists(sp):
+            h.update(fname.encode("utf-8"))
+            with open(sp, "rb") as f:
+                h.update(f.read())
+    tag = h.hexdigest()[:8]
+    dst_name = f"lens_ext_rt_{tag}"
+    dst_ext = os.path.join(profile_dir, dst_name)
     os.makedirs(dst_ext, exist_ok=True)
-    for fname in ("manifest.json", "background.js", "content.js"):
+    for fname in files_to_copy:
         sp = os.path.join(src_ext, fname)
         if os.path.exists(sp):
             shutil.copy2(sp, os.path.join(dst_ext, fname))
+
+    # Clean up older staged extension directories from previous plugin versions
+    try:
+        for entry in os.listdir(profile_dir):
+            if (entry == "lens_ext_rt" or entry.startswith("lens_ext_rt_")) and entry != dst_name:
+                old_path = os.path.join(profile_dir, entry)
+                if os.path.isdir(old_path):
+                    shutil.rmtree(old_path, ignore_errors=True)
+    except OSError:
+        pass
     return dst_ext
 
 
-def _start_lens_helper(ext_dir, profile_dir, wm, sel_cx, screen_name, existing_ids):
-    if not ext_dir or wm == "unknown":
+def _start_lens_helper(ext_dir, profile_dir, wm, sel_cx, screen_name, existing_ids, image_path=""):
+    if not ext_dir:
+        return
+    if wm == "unknown" and not image_path:
         return
     pid_file = os.path.join(profile_dir, "helper.pid") if profile_dir else ""
     _kill_previous_helper(pid_file)
@@ -937,6 +963,8 @@ def _start_lens_helper(ext_dir, profile_dir, wm, sel_cx, screen_name, existing_i
     ]
     if pid_file:
         cmd += ["--pid-file", pid_file]
+    if image_path and os.path.exists(image_path):
+        cmd += ["--image-path", image_path]
 
     try:
         proc = subprocess.Popen(
@@ -969,14 +997,63 @@ def cmd_lens_helper(args):
     existing = {p.strip() for p in str(args.existing_ids or "").split(",") if p.strip()}
     state = {"cid": None, "x": 0, "y": 0}
     drag_lock = threading.Lock()
+    img_lock = threading.Lock()
+
+    # Read cropped image into RAM before signaling READY so the caller can remove temp files immediately
+    pending_img = {"bytes": None, "mime": "image/jpeg", "id": "", "expires": 0.0}
+    if args.image_path and os.path.exists(args.image_path):
+        try:
+            with open(args.image_path, "rb") as f:
+                raw_img = f.read()
+            if raw_img:
+                pending_img["bytes"] = raw_img
+                pending_img["mime"] = "image/png" if args.image_path.lower().endswith(".png") else "image/jpeg"
+                pending_img["id"] = uuid.uuid4().hex
+                pending_img["expires"] = time.monotonic() + 25.0
+        except OSError:
+            pass
 
     class DragHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *a):
             pass
 
+        def do_GET(self):
+            if self.headers.get("X-Token") != token:
+                self.send_response(403)
+                self.end_headers()
+                return
+            if self.path == "/pending-image":
+                with img_lock:
+                    data = pending_img["bytes"]
+                    mime = pending_img["mime"]
+                    img_id = pending_img["id"]
+                    if data is not None and time.monotonic() > pending_img["expires"]:
+                        pending_img["bytes"] = None
+                        data = None
+                if not data:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Image-Id", img_id)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.end_headers()
+
         def do_POST(self):
             if self.headers.get("X-Token") != token:
                 self.send_response(403)
+                self.end_headers()
+                return
+            if self.path == "/clear-pending-image":
+                with img_lock:
+                    pending_img["bytes"] = None
+                self.send_response(200)
                 self.end_headers()
                 return
             if self.path == "/drag":
@@ -1007,7 +1084,14 @@ def cmd_lens_helper(args):
     try:
         os.makedirs(args.ext_dir, exist_ok=True)
         with open(os.path.join(args.ext_dir, "bridge.json"), "w") as f:
-            json.dump({"port": port, "token": token, "dragMode": drag_mode, "wm": wm}, f)
+            json.dump({
+                "port": port,
+                "token": token,
+                "dragMode": drag_mode,
+                "wm": wm,
+                "hasPendingImage": pending_img["bytes"] is not None,
+                "imageId": pending_img["id"],
+            }, f)
     except OSError:
         pass
 
@@ -1041,37 +1125,46 @@ def cmd_lens_helper(args):
         return tx, ty, tw, th
 
     def _position_and_watch():
-        new_win = None
-        for _ in range(180):
-            wins = wm_list_lens_windows(wm)
-            for w in wins:
-                if w["id"] not in existing:
-                    new_win = w
-                    break
-            if new_win is not None:
-                break
-            time.sleep(0.04)
-
-        if new_win is not None:
-            state["cid"] = new_win["id"]
-            pos = _compute_target_pos(LENS_WIN_W, LENS_WIN_H)
-            if pos is not None:
-                tx, ty, tw, th = pos
-                wm_place_lens_window(wm, new_win, tx, ty, tw, th)
-                state["x"] = tx
-                state["y"] = ty
-                time.sleep(0.26)
-                for w2 in wm_list_lens_windows(wm):
-                    if w2["id"] == new_win["id"]:
-                        if (not w2.get("floating")) or (wm != "niri" and (abs(w2["x"] - tx) > 20 or abs(w2["y"] - ty) > 20)):
-                            wm_place_lens_window(wm, w2, tx, ty, tw, th)
+        if wm != "unknown":
+            new_win = None
+            for _ in range(180):
+                wins = wm_list_lens_windows(wm)
+                for w in wins:
+                    if w["id"] not in existing:
+                        new_win = w
                         break
+                if new_win is not None:
+                    break
+                time.sleep(0.04)
 
-        deadline = time.monotonic() + 900.0
-        while time.monotonic() < deadline:
-            time.sleep(2.0)
-            if not wm_list_lens_windows(wm):
-                break
+            if new_win is not None:
+                state["cid"] = new_win["id"]
+                pos = _compute_target_pos(LENS_WIN_W, LENS_WIN_H)
+                if pos is not None:
+                    tx, ty, tw, th = pos
+                    wm_place_lens_window(wm, new_win, tx, ty, tw, th)
+                    state["x"] = tx
+                    state["y"] = ty
+                    time.sleep(0.26)
+                    for w2 in wm_list_lens_windows(wm):
+                        if w2["id"] == new_win["id"]:
+                            if (not w2.get("floating")) or (wm != "niri" and (abs(w2["x"] - tx) > 20 or abs(w2["y"] - ty) > 20)):
+                                wm_place_lens_window(wm, w2, tx, ty, tw, th)
+                            break
+
+            deadline = time.monotonic() + 900.0
+            while time.monotonic() < deadline:
+                time.sleep(2.0)
+                if not wm_list_lens_windows(wm):
+                    break
+        else:
+            # Unknown WM: keep helper alive only long enough for the extension to pull the pending image
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                with img_lock:
+                    if pending_img["bytes"] is None:
+                        break
         server.shutdown()
 
     t = threading.Thread(target=_position_and_watch, daemon=True)
@@ -1089,16 +1182,15 @@ def cmd_lens_helper(args):
     return 0
 
 
-def open_floating_app_window(url, profile_dir="", sel_cx=-1.0, screen_name=""):
+def open_floating_app_window(url, profile_dir="", sel_cx=-1.0, screen_name="", image_path=""):
     if not (url.startswith("http://") or url.startswith("https://")):
-        return False
+        return False, ""
     if profile_dir:
         os.makedirs(profile_dir, exist_ok=True)
     wm = detect_compositor()
     ext_dir = _stage_runtime_extension(profile_dir)
-    existing_ids = [w["id"] for w in wm_list_lens_windows(wm)] if wm != "unknown" else []
-    _start_lens_helper(ext_dir, profile_dir, wm, sel_cx, screen_name, existing_ids)
 
+    chromium_exe = None
     for browser in (
         "chromium",
         "google-chrome-stable",
@@ -1109,38 +1201,45 @@ def open_floating_app_window(url, profile_dir="", sel_cx=-1.0, screen_name=""):
     ):
         exe = shutil.which(browser)
         if exe:
-            try:
-                cmd = [
-                    exe,
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--force-dark-mode",
-                    "--ozone-platform-hint=auto",
-                    "--disable-features=OverscrollHistoryNavigation",
-                    f"--window-size={LENS_WIN_W},{LENS_WIN_H}",
-                ]
-                if profile_dir:
-                    cmd.append(f"--user-data-dir={profile_dir}")
-                if ext_dir and os.path.isdir(ext_dir):
-                    cmd.append(f"--load-extension={ext_dir}")
-                cmd.append(f"--app={url}")
-                subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                return True
-            except Exception:
-                pass
+            chromium_exe = exe
+            break
+
+    if chromium_exe:
+        existing_ids = [w["id"] for w in wm_list_lens_windows(wm)] if wm != "unknown" else []
+        _start_lens_helper(ext_dir, profile_dir, wm, sel_cx, screen_name, existing_ids, image_path=image_path)
+        try:
+            cmd = [
+                chromium_exe,
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--force-dark-mode",
+                "--ozone-platform-hint=auto",
+                "--disable-features=OverscrollHistoryNavigation",
+                f"--window-size={LENS_WIN_W},{LENS_WIN_H}",
+            ]
+            if profile_dir:
+                cmd.append(f"--user-data-dir={profile_dir}")
+            if ext_dir and os.path.isdir(ext_dir):
+                cmd.append(f"--load-extension={ext_dir}")
+            cmd.append(f"--app={url}")
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, "chromium"
+        except Exception:
+            pass
+
     xdg = shutil.which("xdg-open")
     if xdg:
         try:
             subprocess.Popen([xdg, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-            return True
+            return True, "xdg"
         except Exception:
             pass
-    return False
+    return False, ""
 
 
 def _visual_search_url(engine, hl, img_url=""):
@@ -1184,11 +1283,14 @@ def cmd_lens_popup(args):
             })
             return 0
 
-        # Step 2: Only if zbarimg confirmed NO QR code, either upload (opt-in, 60-min expiry) or copy locally
+        # Step 2: Only if zbarimg confirmed NO QR code, either upload (opt-in, 60-min expiry)
+        # or pass locally via loopback extension bridge (auto-insert with zero third-party hosting)
         hl = "ru" if str(args.hl).lower().startswith("ru") else "en"
         img_url = upload_tmpfiles_60m(crop_jpg) if (args.allow_upload and has_zbar) else ""
+        sel_cx = args.sel_cx if args.sel_cx >= 0.0 else (args.rx + args.rw * 0.5)
         if img_url:
             target_url = _visual_search_url(args.engine, hl, img_url)
+            open_floating_app_window(target_url, args.profile_dir, sel_cx=sel_cx, screen_name=args.screen)
             method = "upload"
         else:
             copied = False
@@ -1196,10 +1298,18 @@ def cmd_lens_popup(args):
                 crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_png)
                 copied = copy_image_to_clipboard(crop_png if os.path.exists(crop_png) else crop_jpg)
             target_url = _visual_search_url(args.engine, hl, "")
-            method = "clipboard" if copied else "browser"
+            _, browser_kind = open_floating_app_window(
+                target_url,
+                args.profile_dir,
+                sel_cx=sel_cx,
+                screen_name=args.screen,
+                image_path=crop_jpg,
+            )
+            if browser_kind == "chromium":
+                method = "local_auto"
+            else:
+                method = "clipboard" if copied else "browser"
 
-        sel_cx = args.sel_cx if args.sel_cx >= 0.0 else (args.rx + args.rw * 0.5)
-        open_floating_app_window(target_url, args.profile_dir, sel_cx=sel_cx, screen_name=args.screen)
         out_json({"ok": True, "kind": "visual", "url": target_url, "method": method})
         return 0
 
@@ -1242,9 +1352,394 @@ def cmd_ocr_crop(args):
 
 
 def cmd_open_app(url, profile_dir="", sel_cx=-1.0, screen_name=""):
-    ok = open_floating_app_window(url, profile_dir, sel_cx=sel_cx, screen_name=screen_name)
+    ok, _ = open_floating_app_window(url, profile_dir, sel_cx=sel_cx, screen_name=screen_name)
     out_json({"ok": ok})
     return 0 if ok else 1
+
+
+def cmd_cleanup(cache_dir, paths):
+    if not cache_dir:
+        return 0
+    base = os.path.realpath(cache_dir)
+    for p in paths:
+        if not p:
+            continue
+        rp = os.path.realpath(p)
+        if rp.startswith(base + os.sep) and os.path.isfile(rp):
+            try:
+                os.remove(rp)
+            except OSError:
+                pass
+    return 0
+
+
+def _pick_auto_target_lang(text, ui_lang):
+    cyr = sum(1 for c in text if "\u0400" <= c <= "\u04FF")
+    lat = sum(1 for c in text if ("a" <= c.lower() <= "z"))
+    ui = str(ui_lang or "en").lower()
+    if ui.startswith("ru"):
+        return "en" if (cyr > 0 and cyr >= lat) else "ru"
+    if ui.startswith("uk"):
+        return "en" if (cyr > 0 and cyr >= lat) else "uk"
+    return "en" if (lat == 0 or cyr > lat) else "ru"
+
+
+def _google_translate(text, target_lang):
+    data = urllib.parse.urlencode({"q": text}).encode("utf-8")
+    tl = urllib.parse.quote(target_lang, safe="-")
+    url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t"
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "User-Agent": "SerpantinumQuickLens/1.0",
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    segs = payload[0] if isinstance(payload, list) and len(payload) > 0 and isinstance(payload[0], list) else []
+    translated = "".join(str(seg[0]) for seg in segs if isinstance(seg, list) and len(seg) > 0 and seg[0])
+    src_lang = str(payload[2]) if isinstance(payload, list) and len(payload) > 2 and payload[2] else ""
+    return translated.strip(), src_lang.lower()
+
+
+def _mymemory_translate(text, src_lang, target_lang):
+    pair = f"{src_lang or 'autodetect'}|{target_lang}"
+    qs = urllib.parse.urlencode({"q": text[:500], "langpair": pair})
+    req = urllib.request.Request(
+        f"https://api.mymemory.translated.net/get?{qs}",
+        headers={"User-Agent": "SerpantinumQuickLens/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    translated = str((payload.get("responseData") or {}).get("translatedText") or "").strip()
+    return translated
+
+
+def cmd_translate(text, target, ui_lang):
+    clean = str(text or "").strip()
+    if not clean:
+        out_json({"ok": False, "code": "empty_text", "error": "No text to translate."})
+        return 1
+    if len(clean) > 4500:
+        clean = clean[:4500]
+
+    req_target = str(target or "auto").strip()
+    is_auto = (req_target == "" or req_target.lower() == "auto")
+    tl = _pick_auto_target_lang(clean, ui_lang) if is_auto else req_target
+
+    try:
+        translated, src = _google_translate(clean, tl)
+        # If auto mode picked the same language as detected source, flip automatically
+        if is_auto and src and src.split("-")[0] == tl.split("-")[0]:
+            alt_tl = "en" if tl.lower().startswith(("ru", "uk")) else "ru"
+            translated2, src2 = _google_translate(clean, alt_tl)
+            if translated2:
+                translated, src, tl = translated2, (src2 or src), alt_tl
+        if translated:
+            out_json({
+                "ok": True,
+                "translated": translated,
+                "sourceLang": src or "auto",
+                "targetLang": tl,
+            })
+            return 0
+    except Exception:
+        pass
+
+    try:
+        fb_src = "ru" if tl.lower().startswith("en") else "en"
+        fb = _mymemory_translate(clean, fb_src, tl)
+        if fb:
+            out_json({
+                "ok": True,
+                "translated": fb,
+                "sourceLang": fb_src,
+                "targetLang": tl,
+            })
+            return 0
+    except Exception:
+        pass
+
+    out_json({"ok": False, "code": "translate_failed", "error": "Could not translate text. Check your network connection."})
+    return 1
+
+
+# --- Multi-WM global hotkey management (explicitly user-triggered from Settings.qml) ---
+
+HOTKEY_MARKER = "serpantinum-quick-lens-hotkey"
+HOTKEY_CMD_ARGV = [
+    "serpantinum", "ipc", "call", "plugins", "call",
+    "eclipsefatima.quick-lens", "circleSearch", "visual",
+]
+HOTKEY_CMD_STR = " ".join(HOTKEY_CMD_ARGV)
+
+_VALID_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_VALID_MODS = ("Super", "Ctrl", "Alt", "Shift")
+
+
+def _parse_hotkey(combo):
+    raw = str(combo or "").strip()
+    if not raw:
+        return [], ""
+    parts = [p.strip() for p in raw.split("+") if p.strip()]
+    mods = []
+    key = ""
+    mod_aliases = {
+        "super": "Super", "meta": "Super", "mod": "Super", "mod4": "Super", "win": "Super",
+        "ctrl": "Ctrl", "control": "Ctrl",
+        "alt": "Alt", "mod1": "Alt",
+        "shift": "Shift",
+    }
+    for p in parts:
+        low = p.lower()
+        if low in mod_aliases:
+            m = mod_aliases[low]
+            if m not in mods:
+                mods.append(m)
+        else:
+            key = p
+    mods = [m for m in _VALID_MODS if m in mods]
+    if not key or not _VALID_KEY_RE.match(key):
+        return [], ""
+    return mods, key
+
+
+def _atomic_write_text(path, content):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    mode = None
+    if os.path.exists(path):
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            mode = None
+    fd, tmp_path = tempfile.mkstemp(prefix=".ql-hk-", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _strip_marked_block(lines):
+    out = []
+    i = 0
+    while i < len(lines):
+        if HOTKEY_MARKER in lines[i]:
+            i += 2  # skip marker comment line and the single managed bind line below it
+            continue
+        out.append(lines[i])
+        i += 1
+    while out and out[-1].strip() == "":
+        out.pop()
+    return out
+
+
+def _mango_key(key):
+    m = {"Space": "space", "Page_Up": "Prior", "Page_Down": "Next"}
+    return m.get(key, key.upper() if len(key) == 1 else key)
+
+
+def _niri_key(key):
+    m = {"Page_Up": "Page_Up", "Page_Down": "Page_Down", "Return": "Return", "Space": "Space"}
+    return m.get(key, key.upper() if len(key) == 1 else key)
+
+
+def _sway_key(key):
+    m = {"Space": "space", "Page_Up": "Prior", "Page_Down": "Next"}
+    return m.get(key, key.lower() if len(key) == 1 else key)
+
+
+def _find_wm_keybinds_file(wm):
+    home = os.path.expanduser("~")
+    if wm == "mango":
+        for p in (
+            os.path.join(home, ".config/mango/config/keybinds.conf"),
+            os.path.join(home, ".config/mango/config.conf"),
+        ):
+            if os.path.exists(p):
+                return p, "mango"
+        return os.path.join(home, ".config/mango/config/keybinds.conf"), "mango"
+    if wm == "hyprland":
+        lua_p = os.path.join(home, ".config/hypr/config/keybinds.lua")
+        if os.path.exists(lua_p):
+            return lua_p, "hypr_lua"
+        conf_p = os.path.join(home, ".config/hypr/hyprland.conf")
+        if os.path.exists(conf_p):
+            return conf_p, "hypr_conf"
+        return lua_p, "hypr_lua"
+    if wm == "niri":
+        for p in (
+            os.path.join(home, ".config/niri/config/keybinds.kdl"),
+            os.path.join(home, ".config/niri/config.kdl"),
+        ):
+            if os.path.exists(p):
+                return p, "niri"
+        return os.path.join(home, ".config/niri/config/keybinds.kdl"), "niri"
+    if wm == "sway":
+        for p in (
+            os.path.join(home, ".config/sway/configDir/keybinds"),
+            os.path.join(home, ".config/sway/config"),
+        ):
+            if os.path.exists(p):
+                return p, "sway"
+        return os.path.join(home, ".config/sway/configDir/keybinds"), "sway"
+    if wm == "umbriel":
+        for p in (
+            os.path.join(home, ".config/umbriel/config/keybinds.toml"),
+            os.path.join(home, ".config/umbriel/config.toml"),
+        ):
+            if os.path.exists(p):
+                return p, "umbriel"
+        return os.path.join(home, ".config/umbriel/config/keybinds.toml"), "umbriel"
+    return "", "unknown"
+
+
+def _reload_wm_config(wm):
+    if wm == "mango":
+        ok, _ = _run_ok(["mmsg", "dispatch", "reload_config"], timeout=3.0)
+        return ok
+    if wm == "hyprland":
+        ok, _ = _run_ok(["hyprctl", "reload"], timeout=3.0)
+        return ok
+    if wm == "sway":
+        ok, _ = _run_ok(["swaymsg", "reload"], timeout=3.0)
+        return ok
+    if wm == "niri":
+        return True  # Niri hot-reloads config files automatically
+    if wm == "umbriel":
+        ok, _ = _run_ok(["umbriel", "msg", "reload"], timeout=3.0)
+        return ok
+    return False
+
+
+def cmd_hotkey_info():
+    wm = detect_compositor()
+    cfg_path, fmt = _find_wm_keybinds_file(wm)
+    out_json({
+        "ok": True,
+        "wm": wm,
+        "format": fmt,
+        "configPath": cfg_path,
+        "supported": wm != "unknown",
+        "command": HOTKEY_CMD_STR,
+    })
+    return 0
+
+
+def cmd_set_hotkey(combo):
+    wm = detect_compositor()
+    cfg_path, fmt = _find_wm_keybinds_file(wm)
+    if wm == "unknown" or not cfg_path:
+        out_json({
+            "ok": False,
+            "code": "unsupported_wm",
+            "wm": wm,
+            "command": HOTKEY_CMD_STR,
+            "error": "Unsupported Wayland compositor. Bind the command manually in your WM config.",
+        })
+        return 1
+
+    combo_clean = str(combo or "").strip()
+    mods, key = _parse_hotkey(combo_clean)
+    if combo_clean and not key:
+        out_json({"ok": False, "code": "invalid_combo", "wm": wm, "error": "Invalid key combination."})
+        return 1
+
+    existing_text = ""
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
+                existing_text = f.read()
+        except OSError as e:
+            out_json({"ok": False, "code": "read_failed", "wm": wm, "error": str(e)})
+            return 1
+
+    lines = existing_text.splitlines()
+    cleaned = _strip_marked_block(lines)
+
+    if key:
+        if fmt == "mango":
+            mod_map = {"Super": "SUPER", "Ctrl": "CTRL", "Alt": "ALT", "Shift": "SHIFT"}
+            mod_str = "+".join(mod_map[m] for m in mods) if mods else "NONE"
+            cleaned.append("")
+            cleaned.append(f"# {HOTKEY_MARKER}")
+            cleaned.append(f"bind={mod_str},{_mango_key(key)},spawn,{HOTKEY_CMD_STR}")
+        elif fmt == "hypr_lua":
+            mod_map = {"Super": "SUPER", "Ctrl": "CTRL", "Alt": "ALT", "Shift": "SHIFT"}
+            parts = [mod_map[m] for m in mods] + [_mango_key(key)]
+            combo_lua = " + ".join(parts)
+            cleaned.append("")
+            cleaned.append(f"-- {HOTKEY_MARKER}")
+            cleaned.append(f'hl.bind("{combo_lua}", hl.dsp.exec_cmd("{HOTKEY_CMD_STR}"))')
+        elif fmt == "hypr_conf":
+            mod_map = {"Super": "SUPER", "Ctrl": "CTRL", "Alt": "ALT", "Shift": "SHIFT"}
+            mod_str = " ".join(mod_map[m] for m in mods)
+            cleaned.append("")
+            cleaned.append(f"# {HOTKEY_MARKER}")
+            cleaned.append(f"bind = {mod_str}, {_mango_key(key)}, exec, {HOTKEY_CMD_STR}")
+        elif fmt == "sway":
+            mod_map = {"Super": "Mod4", "Ctrl": "Control", "Alt": "Mod1", "Shift": "Shift"}
+            parts = [mod_map[m] for m in mods] + [_sway_key(key)]
+            cleaned.append("")
+            cleaned.append(f"# {HOTKEY_MARKER}")
+            cleaned.append(f"bindsym {'+'.join(parts)} exec {HOTKEY_CMD_STR}")
+        elif fmt == "niri":
+            mod_map = {"Super": "Super", "Ctrl": "Ctrl", "Alt": "Alt", "Shift": "Shift"}
+            parts = [mod_map[m] for m in mods] + [_niri_key(key)]
+            spawn_args = " ".join(f'"{a}"' for a in HOTKEY_CMD_ARGV)
+            block = [
+                f"    // {HOTKEY_MARKER}",
+                f"    {'+'.join(parts)} {{ spawn {spawn_args}; }}",
+            ]
+            # Insert right before the closing brace of binds { ... }
+            insert_idx = -1
+            for idx in range(len(cleaned) - 1, -1, -1):
+                if cleaned[idx].strip() == "}":
+                    insert_idx = idx
+                    break
+            if insert_idx >= 0:
+                cleaned = cleaned[:insert_idx] + block + cleaned[insert_idx:]
+            else:
+                cleaned.extend(["binds {"] + block + ["}"])
+        elif fmt == "umbriel":
+            mod_map = {"Super": "Mod", "Ctrl": "Ctrl", "Alt": "Alt", "Shift": "Shift"}
+            parts = [mod_map[m] for m in mods] + [_niri_key(key)]
+            if not any(ln.strip() == "[keybinds]" for ln in cleaned):
+                cleaned.append("[keybinds]")
+            cleaned.append("")
+            cleaned.append(f"# {HOTKEY_MARKER}")
+            cleaned.append(f'"{ "+".join(parts) }" = {{ action = "spawn {HOTKEY_CMD_STR}", repeat = false }}')
+
+    new_text = "\n".join(cleaned) + ("\n" if cleaned else "")
+    try:
+        _atomic_write_text(cfg_path, new_text)
+    except OSError as e:
+        out_json({"ok": False, "code": "write_failed", "wm": wm, "error": str(e)})
+        return 1
+
+    reloaded = _reload_wm_config(wm)
+    canonical = "+".join(mods + [key]) if key else ""
+    out_json({
+        "ok": True,
+        "wm": wm,
+        "configPath": cfg_path,
+        "combo": canonical,
+        "reloaded": reloaded,
+    })
+    return 0
 
 
 def capture_with_slurp(dst_png, upscale_for_ocr=False):
@@ -1320,10 +1815,20 @@ def cmd_process_slurp(args):
         hl = "ru" if str(args.hl).lower().startswith("ru") else "en"
         img_url = upload_tmpfiles_60m(crop_png) if (args.allow_upload and has_zbar) else ""
         if img_url:
-            out_json({"ok": True, "kind": "visual", "url": _visual_search_url(args.engine, hl, img_url), "method": "upload"})
+            target_url = _visual_search_url(args.engine, hl, img_url)
+            opened = False
+            if args.profile_dir:
+                opened, _ = open_floating_app_window(target_url, args.profile_dir)
+            out_json({"ok": True, "kind": "visual", "url": target_url, "method": "upload", "opened": opened})
             return 0
         copied = copy_image_to_clipboard(crop_png) if args.allow_clipboard else False
-        out_json({"ok": True, "kind": "visual", "url": _visual_search_url(args.engine, hl, ""), "method": "clipboard" if copied else "browser"})
+        target_url = _visual_search_url(args.engine, hl, "")
+        opened = False
+        browser_kind = ""
+        if args.profile_dir:
+            opened, browser_kind = open_floating_app_window(target_url, args.profile_dir, image_path=crop_png)
+        method = "local_auto" if browser_kind == "chromium" else ("clipboard" if copied else "browser")
+        out_json({"ok": True, "kind": "visual", "url": target_url, "method": method, "opened": opened})
         return 0
 
 
@@ -1368,6 +1873,21 @@ def main():
     p_lh.add_argument("--sel-cx", type=float, default=-1.0)
     p_lh.add_argument("--screen", default="")
     p_lh.add_argument("--existing-ids", default="")
+    p_lh.add_argument("--image-path", default="")
+
+    p_cl = sub.add_parser("cleanup")
+    p_cl.add_argument("--cache-dir", required=True)
+    p_cl.add_argument("paths", nargs="*")
+
+    sub.add_parser("hotkey-info")
+
+    p_hk = sub.add_parser("set-hotkey")
+    p_hk.add_argument("--combo", default="")
+
+    p_tr = sub.add_parser("translate")
+    p_tr.add_argument("--text", required=True)
+    p_tr.add_argument("--target", default="auto")
+    p_tr.add_argument("--ui-lang", default="en")
 
     p_oc = sub.add_parser("ocr-crop")
     p_oc.add_argument("--mode", choices=["ocr", "qr", "search_text"], default="ocr")
@@ -1392,6 +1912,7 @@ def main():
     p_pr.add_argument("--engine", default="lens")
     p_pr.add_argument("--hl", default="en")
     p_pr.add_argument("--slurp", action="store_true")
+    p_pr.add_argument("--profile-dir", default="")
     p_pr.add_argument("--allow-upload", action="store_true")
     p_pr.add_argument("--allow-clipboard", action="store_true")
 
@@ -1406,6 +1927,14 @@ def main():
         return cmd_lens_popup(args)
     if args.cmd == "lens-helper":
         return cmd_lens_helper(args)
+    if args.cmd == "cleanup":
+        return cmd_cleanup(args.cache_dir, args.paths)
+    if args.cmd == "hotkey-info":
+        return cmd_hotkey_info()
+    if args.cmd == "set-hotkey":
+        return cmd_set_hotkey(args.combo)
+    if args.cmd == "translate":
+        return cmd_translate(args.text, args.target, args.ui_lang)
     if args.cmd == "ocr-crop":
         return cmd_ocr_crop(args)
     if args.cmd == "open-app":

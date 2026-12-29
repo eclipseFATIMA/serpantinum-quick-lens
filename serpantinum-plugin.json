@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "eclipsefatima.quick-lens",
   "name": "@name",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "@description",
   "authors": [
     "eclipsefatima"
@@ -16,6 +16,17 @@
     "exec",
     "clipboard",
     "network"
+  ],
+  "programs": [
+    "python3",
+    "grim",
+    "tesseract",
+    "wl-copy",
+    { "name": "magick", "optional": true },
+    { "name": "ffmpeg", "optional": true },
+    { "name": "slurp", "optional": true },
+    { "name": "zbarimg", "optional": true },
+    { "name": "chromium", "optional": true }
   ],
   "contributes": {
     "barModules": [
@@ -70,70 +81,6 @@
         }
       }
     ],
-    "settings": [
-      {
-        "key": "selectionMode",
-        "type": "select",
-        "label": "@settings.selectionMode",
-        "description": "@settings.selectionModeDesc",
-        "default": "circle",
-        "options": [
-          { "value": "circle", "label": "@settings.modeCircle" },
-          { "value": "slurp", "label": "@settings.modeSlurp" }
-        ]
-      },
-      {
-        "key": "ocrLang",
-        "type": "text",
-        "label": "@settings.ocrLang",
-        "description": "@settings.ocrLangDesc",
-        "default": "eng+rus"
-      },
-      {
-        "key": "visualEngine",
-        "type": "select",
-        "label": "@settings.visualEngine",
-        "description": "@settings.visualEngineDesc",
-        "default": "lens",
-        "options": [
-          { "value": "lens", "label": "Google Lens" },
-          { "value": "yandex", "label": "Yandex Images" },
-          { "value": "bing", "label": "Bing Visual Search" }
-        ]
-      },
-      {
-        "key": "visualUpload",
-        "type": "switch",
-        "label": "@settings.visualUpload",
-        "description": "@settings.visualUploadDesc",
-        "default": false
-      },
-      {
-        "key": "textSearchEngine",
-        "type": "select",
-        "label": "@settings.textSearchEngine",
-        "description": "@settings.textSearchEngineDesc",
-        "default": "google",
-        "options": [
-          { "value": "google", "label": "Google" },
-          { "value": "duckduckgo", "label": "DuckDuckGo" },
-          { "value": "yandex", "label": "Yandex" }
-        ]
-      },
-      {
-        "key": "autoOpenQr",
-        "type": "switch",
-        "label": "@settings.autoOpenQr",
-        "description": "@settings.autoOpenQrDesc",
-        "default": false
-      },
-      {
-        "key": "notifyResults",
-        "type": "switch",
-        "label": "@settings.notifyResults",
-        "description": "@settings.notifyResultsDesc",
-        "default": true
-      }
-    ]
+    "settings": "Settings.qml"
   }
 }

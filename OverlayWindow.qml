@@ -32,6 +32,12 @@ PluginWindow {
 
     readonly property bool isWorking: !!(mainObj && mainObj.overlayWorking)
     readonly property string qrResult: mainObj ? String(mainObj.overlayQrText || "") : ""
+    readonly property bool isTranslating: !!(mainObj && mainObj.translating)
+    readonly property string translatedText: mainObj ? String(mainObj.translatedText || "") : ""
+    readonly property string translatedSrc: mainObj ? String(mainObj.translatedSrcLang || "") : ""
+    readonly property string translatedDst: mainObj ? String(mainObj.translatedDstLang || "") : ""
+    readonly property string translateErr: mainObj ? String(mainObj.translateError || "") : ""
+    readonly property bool hasTranslatePanel: root.selectedLiveText !== "" && !root.drawing && !root.hasFrame && (root.isTranslating || root.translatedText !== "" || root.translateErr !== "")
     property string circleMode: mainObj ? mainObj.activeMode : "visual"
 
     // Freehand circling state (no frame while drawing)
@@ -42,6 +48,7 @@ PluginWindow {
     // Post-release rounded white corner-bracket frame
     property bool hasFrame: false
     property real frameOpacity: 0.0
+    property real frameScale: 1.0
     property real selX: 0
     property real selY: 0
     property real selW: 0
@@ -64,9 +71,70 @@ PluginWindow {
 
     property string toastMessage: ""
     property bool toastIsError: false
-    property real introWash: 1.0
+
+    // Silky multi-stage Circle-to-Search animation properties
+    property real introProgress: 0.0     // 0 -> 1 over 1350ms (aurora wave + sparkles)
+    property real dimProgress: 0.0       // 0 -> 1 over 540ms (smooth vignette & screen settle)
+    property real uiEnter: 0.0           // 0 -> 1 over 680ms (staggered bottom capsule & close button)
+    property real exitOpacity: 1.0       // 1 -> 0 over 150ms on graceful close
+    property bool closing: false
     property real loadSweep: 0.0
+    property real auroraBreath: 0.0      // Subtle GPU-only ambient edge breathing
     property int _focusRetries: 0
+
+    readonly property var _translateLangs: [
+        { code: "ru", label: "Русский" },
+        { code: "en", label: "English" },
+        { code: "uk", label: "Українська" },
+        { code: "de", label: "Deutsch" },
+        { code: "fr", label: "Français" },
+        { code: "es", label: "Español" },
+        { code: "it", label: "Italiano" },
+        { code: "pl", label: "Polski" },
+        { code: "pt", label: "Português" },
+        { code: "tr", label: "Türkçe" },
+        { code: "ja", label: "日本語" },
+        { code: "ko", label: "한국어" },
+        { code: "zh-CN", label: "中文" }
+    ]
+
+    // Deterministic 4-point sparkles scattered across the screen for the Circle-to-Search sweep
+    readonly property var _sparkles: [
+        { x: 0.14, y: 0.82, s: 10, d: 0.04, c: 0 },
+        { x: 0.28, y: 0.74, s: 14, d: 0.10, c: 1 },
+        { x: 0.44, y: 0.86, s: 9,  d: 0.06, c: 2 },
+        { x: 0.62, y: 0.78, s: 15, d: 0.09, c: 0 },
+        { x: 0.78, y: 0.84, s: 11, d: 0.05, c: 3 },
+        { x: 0.88, y: 0.70, s: 10, d: 0.14, c: 1 },
+        { x: 0.10, y: 0.58, s: 13, d: 0.18, c: 2 },
+        { x: 0.24, y: 0.50, s: 16, d: 0.23, c: 0 },
+        { x: 0.39, y: 0.60, s: 11, d: 0.19, c: 3 },
+        { x: 0.54, y: 0.52, s: 15, d: 0.24, c: 1 },
+        { x: 0.71, y: 0.58, s: 12, d: 0.20, c: 2 },
+        { x: 0.85, y: 0.48, s: 14, d: 0.26, c: 0 },
+        { x: 0.18, y: 0.34, s: 12, d: 0.32, c: 1 },
+        { x: 0.33, y: 0.28, s: 15, d: 0.36, c: 0 },
+        { x: 0.49, y: 0.36, s: 10, d: 0.31, c: 3 },
+        { x: 0.64, y: 0.30, s: 14, d: 0.35, c: 2 },
+        { x: 0.80, y: 0.32, s: 11, d: 0.34, c: 1 },
+        { x: 0.91, y: 0.24, s: 9,  d: 0.40, c: 0 },
+        { x: 0.12, y: 0.16, s: 11, d: 0.44, c: 2 },
+        { x: 0.42, y: 0.14, s: 13, d: 0.46, c: 0 },
+        { x: 0.69, y: 0.15, s: 12, d: 0.45, c: 3 },
+        { x: 0.26, y: 0.19, s: 9,  d: 0.42, c: 1 }
+    ]
+
+    function _colorRgba(col, alpha) {
+        var c = Qt.color(col);
+        return "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + "," + Math.round(c.b * 255) + "," + alpha.toFixed(3) + ")";
+    }
+
+    function requestClose() {
+        if (closing) return;
+        closing = true;
+        if (mainObj) mainObj.cancelActiveAction();
+        closeAnim.restart();
+    }
 
     Timer {
         id: focusRetryTimer
@@ -89,14 +157,72 @@ PluginWindow {
         focusRetryTimer.restart();
     }
 
-    NumberAnimation {
-        id: introWashAnim
-        target: root
-        property: "introWash"
-        from: 1.0
-        to: 0.0
-        duration: 520
-        easing.type: Easing.OutCubic
+    // Master silky intro choreography
+    ParallelAnimation {
+        id: introAnim
+
+        NumberAnimation {
+            target: root
+            property: "dimProgress"
+            from: 0.0
+            to: 1.0
+            duration: 540
+            easing.type: Easing.OutCubic
+        }
+
+        NumberAnimation {
+            target: root
+            property: "introProgress"
+            from: 0.0
+            to: 1.0
+            duration: 1350
+            easing.type: Easing.OutCubic
+        }
+
+        SequentialAnimation {
+            PauseAnimation { duration: 110 }
+            NumberAnimation {
+                target: root
+                property: "uiEnter"
+                from: 0.0
+                to: 1.0
+                duration: 680
+                easing.type: Easing.OutQuint
+            }
+        }
+    }
+
+    // Graceful fast exit fade
+    ParallelAnimation {
+        id: closeAnim
+        NumberAnimation {
+            target: root
+            property: "exitOpacity"
+            to: 0.0
+            duration: 150
+            easing.type: Easing.OutCubic
+        }
+        NumberAnimation {
+            target: root
+            property: "uiEnter"
+            to: 0.0
+            duration: 140
+            easing.type: Easing.InCubic
+        }
+        onFinished: {
+            root.closing = false;
+            root.exitOpacity = 1.0;
+            if (mainObj) mainObj.closeOverlay();
+            else root.close();
+        }
+    }
+
+    // Subtle GPU-only ambient edge glow breathing while overlay stays open
+    SequentialAnimation {
+        running: root.visible && !root.closing
+        loops: Animation.Infinite
+        NumberAnimation { target: root; property: "auroraBreath"; from: 0.0; to: 1.0; duration: 2800; easing.type: Easing.InOutSine }
+        NumberAnimation { target: root; property: "auroraBreath"; from: 1.0; to: 0.0; duration: 2800; easing.type: Easing.InOutSine }
     }
 
     NumberAnimation {
@@ -104,7 +230,7 @@ PluginWindow {
         target: root
         property: "strokeOpacity"
         to: 0.0
-        duration: 190
+        duration: 300
         easing.type: Easing.OutCubic
         onFinished: {
             if (!root.drawing) {
@@ -114,26 +240,36 @@ PluginWindow {
         }
     }
 
-    NumberAnimation {
+    ParallelAnimation {
         id: frameRevealAnim
-        target: root
-        property: "frameOpacity"
-        from: 0.0
-        to: 1.0
-        duration: 190
-        easing.type: Easing.OutCubic
+        NumberAnimation {
+            target: root
+            property: "frameOpacity"
+            from: 0.0
+            to: 1.0
+            duration: 340
+            easing.type: Easing.OutQuint
+        }
+        NumberAnimation {
+            target: root
+            property: "frameScale"
+            from: 1.07
+            to: 1.0
+            duration: 400
+            easing.type: Easing.OutBack
+        }
     }
 
     SequentialAnimation {
         loops: Animation.Infinite
         running: root.isWorking
-        NumberAnimation { target: root; property: "loadSweep"; from: 0.0; to: 1.0; duration: 750; easing.type: Easing.InOutSine }
-        NumberAnimation { target: root; property: "loadSweep"; from: 1.0; to: 0.0; duration: 750; easing.type: Easing.InOutSine }
+        NumberAnimation { target: root; property: "loadSweep"; from: 0.0; to: 1.0; duration: 850; easing.type: Easing.InOutSine }
+        NumberAnimation { target: root; property: "loadSweep"; from: 1.0; to: 0.0; duration: 850; easing.type: Easing.InOutSine }
     }
 
     Timer {
         id: toastTimer
-        interval: 1700
+        interval: 1850
         repeat: false
         onTriggered: root.toastMessage = ""
     }
@@ -150,6 +286,7 @@ PluginWindow {
         textAnchorIdx = -1;
         selectedWordIds = [];
         selectedLiveText = "";
+        if (mainObj) mainObj.clearTranslation();
         drawCanvas.requestPaint();
     }
 
@@ -160,10 +297,20 @@ PluginWindow {
         strokeOpacity = 0.0;
         hasFrame = false;
         frameOpacity = 0.0;
+        frameScale = 1.0;
         selX = 0; selY = 0; selW = 0; selH = 0;
         clearLiveTextSelection();
         if (mainObj) mainObj.cancelActiveAction();
         drawCanvas.requestPaint();
+    }
+
+    function _playIntro() {
+        closing = false;
+        exitOpacity = 1.0;
+        dimProgress = 0.0;
+        introProgress = 0.0;
+        uiEnter = 0.0;
+        introAnim.restart();
     }
 
     function _wordAt(px, py) {
@@ -392,7 +539,9 @@ PluginWindow {
         }
         liveSelMinX = minX; liveSelMinY = minY;
         liveSelMaxX = maxX; liveSelMaxY = maxY;
-        selectedLiveText = out.trim();
+        var nextTxt = out.trim();
+        if (nextTxt !== selectedLiveText && mainObj) mainObj.clearTranslation();
+        selectedLiveText = nextTxt;
         drawCanvas.requestPaint();
     }
 
@@ -450,29 +599,32 @@ PluginWindow {
     onSeqChanged: {
         resetSelection();
         if (mainObj) circleMode = mainObj.activeMode || "visual";
-        introWashAnim.restart();
+        _playIntro();
         acquireOverlayFocus();
     }
 
     onStrokeOpacityChanged: drawCanvas.requestPaint()
     onFrameOpacityChanged: drawCanvas.requestPaint()
-    onIntroWashChanged: drawCanvas.requestPaint()
+    onFrameScaleChanged: drawCanvas.requestPaint()
+    onIntroProgressChanged: drawCanvas.requestPaint()
+    onDimProgressChanged: drawCanvas.requestPaint()
+    onLoadSweepChanged: if (root.isWorking && root.hasFrame) drawCanvas.requestPaint()
     onWordsChanged: drawCanvas.requestPaint()
 
     Component.onCompleted: {
-        introWashAnim.restart();
+        _playIntro();
         acquireOverlayFocus();
     }
 
-    // Escape immediately closes overlay AND aborts any running search/upload!
+    // Escape immediately cancels any running search and smoothly closes overlay
     Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
-        onActivated: if (mainObj) mainObj.closeOverlay(); else root.close()
+        onActivated: root.requestClose()
     }
 
     Shortcut {
-        sequence: StandardKey.Copy
+        sequences: [StandardKey.Copy]
         context: Qt.ApplicationShortcut
         enabled: !quickSearchField.hasFocus
         onActivated: root.copyCurrentSelection()
@@ -482,8 +634,9 @@ PluginWindow {
         id: keyHandler
         anchors.fill: parent
         focus: true
+        opacity: root.exitOpacity
 
-        Keys.onEscapePressed: if (mainObj) mainObj.closeOverlay(); else root.close()
+        Keys.onEscapePressed: root.requestClose()
 
         Keys.onPressed: function(ev) {
             if ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_C) {
@@ -493,7 +646,7 @@ PluginWindow {
             }
         }
 
-        // Exact 1:1 frozen desktop screenshot
+        // Exact 1:1 frozen desktop screenshot with subtle camera-focus settle
         Image {
             id: frozenImg
             anchors.fill: parent
@@ -502,9 +655,71 @@ PluginWindow {
             asynchronous: false
             fillMode: Image.Stretch
             smooth: true
+            scale: 1.0 + (1.0 - root.dimProgress) * 0.012
         }
 
-        // Circle-to-Search + Live Text Canvas
+        // GPU-accelerated subtle ambient edge aurora (0% CPU when idle, silky 144Hz breathing)
+        Item {
+            anchors.fill: parent
+            opacity: root.dimProgress * (root.hasFrame ? 0.35 : 1.0)
+            Behavior on opacity { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
+
+            // Bottom ambient glow
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: Math.round(parent.height * 0.16)
+                opacity: 0.18 + 0.12 * root.auroraBreath
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: "transparent" }
+                    GradientStop { position: 1.0; color: themeObj ? themeObj.blue : "#89b4fa" }
+                }
+            }
+
+            // Top ambient glow
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                height: Math.round(parent.height * 0.12)
+                opacity: 0.12 + 0.10 * (1.0 - root.auroraBreath)
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: themeObj ? themeObj.mauve : "#cba6f7" }
+                    GradientStop { position: 1.0; color: "transparent" }
+                }
+            }
+
+            // Left ambient edge
+            Rectangle {
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.left: parent.left
+                width: Math.round(parent.width * 0.08)
+                opacity: 0.12 + 0.08 * root.auroraBreath
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: themeObj ? themeObj.teal : "#94e2d5" }
+                    GradientStop { position: 1.0; color: "transparent" }
+                }
+            }
+
+            // Right ambient edge
+            Rectangle {
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                width: Math.round(parent.width * 0.08)
+                opacity: 0.12 + 0.08 * (1.0 - root.auroraBreath)
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: "transparent" }
+                    GradientStop { position: 1.0; color: themeObj ? themeObj.sapphire : "#74c7ec" }
+                }
+            }
+        }
+
+        // Circle-to-Search Aurora Sweep + Sparkles + Frame + Live Text Canvas
         Canvas {
             id: drawCanvas
             anchors.fill: parent
@@ -513,23 +728,107 @@ PluginWindow {
                 var ctx = getContext("2d");
                 ctx.clearRect(0, 0, width, height);
 
-                var dimAlpha = root.hasFrame ? (0.18 + 0.34 * root.frameOpacity) : 0.18;
-                ctx.fillStyle = "rgba(17, 20, 34, " + dimAlpha.toFixed(3) + ")";
+                var cBlue = root.themeObj ? root.themeObj.blue : "#89b4fa";
+                var cMauve = root.themeObj ? root.themeObj.mauve : "#cba6f7";
+                var cTeal = root.themeObj ? root.themeObj.teal : "#94e2d5";
+                var cSapphire = root.themeObj ? root.themeObj.sapphire : "#74c7ec";
+                var palette = [cBlue, cMauve, cTeal, cSapphire];
+
+                // Smoothly settled dim scrim
+                var baseDim = 0.19 * root.dimProgress;
+                var dimAlpha = root.hasFrame ? (baseDim + 0.34 * root.frameOpacity) : baseDim;
+                ctx.fillStyle = "rgba(12, 15, 24, " + dimAlpha.toFixed(3) + ")";
                 ctx.fillRect(0, 0, width, height);
 
-                if (root.introWash > 0.01) {
+                // --- Multi-layered Circle-to-Search Entrance Sweep & Sparkles ---
+                if (root.introProgress > 0.001 && root.introProgress < 0.999) {
+                    var p = root.introProgress;
+                    // Smooth bell-shaped envelope: quick velvety rise, long silky tail
+                    var rise = Math.min(1.0, p / 0.18);
+                    var fall = Math.max(0.0, 1.0 - Math.pow(p, 1.35));
+                    var env = rise * fall;
+
                     ctx.save();
-                    var gWash = ctx.createRadialGradient(width * 0.5, height * 0.5, Math.min(width, height) * 0.15, width * 0.5, height * 0.5, Math.max(width, height) * 0.72);
-                    gWash.addColorStop(0.0, "rgba(137, 180, 250, 0.0)");
-                    gWash.addColorStop(0.65, "rgba(137, 180, 250, " + (root.introWash * 0.18).toFixed(3) + ")");
-                    gWash.addColorStop(1.0, "rgba(203, 166, 247, " + (root.introWash * 0.34).toFixed(3) + ")");
-                    ctx.fillStyle = gWash;
+                    // 1. Expanding aurora wave rising from bottom-center across the screen
+                    var waveCy = height * (1.18 - p * 1.48);
+                    var waveBand = Math.max(width, height) * 0.42;
+                    var waveGrad = ctx.createLinearGradient(0, waveCy - waveBand, 0, waveCy + waveBand);
+                    waveGrad.addColorStop(0.0, "rgba(255,255,255,0.0)");
+                    waveGrad.addColorStop(0.32, root._colorRgba(cTeal, env * 0.20));
+                    waveGrad.addColorStop(0.50, root._colorRgba(cBlue, env * 0.34));
+                    waveGrad.addColorStop(0.68, root._colorRgba(cMauve, env * 0.26));
+                    waveGrad.addColorStop(1.0, "rgba(255,255,255,0.0)");
+                    ctx.fillStyle = waveGrad;
                     ctx.fillRect(0, 0, width, height);
+
+                    // 2. Soft luminous crescent crest riding the wavefront
+                    var crestGrad = ctx.createRadialGradient(
+                        width * 0.5, waveCy + height * 0.10, Math.min(width, height) * 0.05,
+                        width * 0.5, waveCy + height * 0.10, Math.max(width, height) * 0.68
+                    );
+                    crestGrad.addColorStop(0.0, "rgba(255,255,255," + (env * 0.22).toFixed(3) + ")");
+                    crestGrad.addColorStop(0.42, root._colorRgba(cSapphire, env * 0.22));
+                    crestGrad.addColorStop(0.76, root._colorRgba(cMauve, env * 0.14));
+                    crestGrad.addColorStop(1.0, "rgba(255,255,255,0.0)");
+                    ctx.fillStyle = crestGrad;
+                    ctx.fillRect(0, 0, width, height);
+
+                    // 3. Perimeter chromatic bloom during entrance
+                    var edgeEnv = Math.sin(Math.min(1.0, p / 0.22) * Math.PI * 0.5) * Math.pow(1.0 - p, 0.9);
+                    var edgeGrad = ctx.createRadialGradient(
+                        width * 0.5, height * 0.5, Math.min(width, height) * 0.22,
+                        width * 0.5, height * 0.5, Math.max(width, height) * 0.72
+                    );
+                    edgeGrad.addColorStop(0.0, "rgba(0,0,0,0.0)");
+                    edgeGrad.addColorStop(0.68, root._colorRgba(cBlue, edgeEnv * 0.18));
+                    edgeGrad.addColorStop(0.88, root._colorRgba(cMauve, edgeEnv * 0.30));
+                    edgeGrad.addColorStop(1.0, root._colorRgba(cTeal, edgeEnv * 0.42));
+                    ctx.fillStyle = edgeGrad;
+                    ctx.fillRect(0, 0, width, height);
+
+                    // 4. Shimmering 4-point sparkles blooming along the sweep
+                    var spList = root._sparkles;
+                    for (var spIdx = 0; spIdx < spList.length; spIdx++) {
+                        var sp = spList[spIdx];
+                        var localT = (p - sp.d) / 0.48;
+                        if (localT <= 0.0 || localT >= 1.0) continue;
+                        var spAlpha = Math.sin(localT * Math.PI);
+                        spAlpha = spAlpha * spAlpha;
+                        var spScale = 0.45 + 0.75 * Math.sin(localT * Math.PI);
+                        var sx = sp.x * width;
+                        var sy = sp.y * height - localT * 18.0;
+                        var sr = sp.s * spScale;
+                        var col = palette[sp.c % palette.length];
+
+                        // Soft halo behind star
+                        ctx.save();
+                        ctx.translate(sx, sy);
+                        ctx.rotate(localT * 0.35);
+                        var halo = ctx.createRadialGradient(0, 0, 0, 0, 0, sr * 1.8);
+                        halo.addColorStop(0.0, root._colorRgba(col, spAlpha * 0.55));
+                        halo.addColorStop(1.0, "rgba(255,255,255,0.0)");
+                        ctx.fillStyle = halo;
+                        ctx.beginPath();
+                        ctx.arc(0, 0, sr * 1.8, 0, Math.PI * 2);
+                        ctx.fill();
+
+                        // Crisp 4-point star
+                        ctx.fillStyle = "rgba(255,255,255," + (spAlpha * 0.92).toFixed(3) + ")";
+                        _drawStar4(ctx, 0, 0, sr);
+                        ctx.restore();
+                    }
                     ctx.restore();
                 }
 
+                // --- Post-release rounded white corner-bracket frame ---
                 if (root.hasFrame && root.selW > 4 && root.selH > 4 && root.frameOpacity > 0.01) {
-                    var bx = root.selX, by = root.selY, bw = root.selW, bh = root.selH;
+                    var sc = root.frameScale;
+                    var cx = root.selX + root.selW * 0.5;
+                    var cy = root.selY + root.selH * 0.5;
+                    var bw = root.selW * sc;
+                    var bh = root.selH * sc;
+                    var bx = cx - bw * 0.5;
+                    var by = cy - bh * 0.5;
                     var rad = Math.min(20, bw / 4, bh / 4);
 
                     ctx.save();
@@ -549,11 +848,27 @@ PluginWindow {
                     ctx.fill();
                     ctx.restore();
 
-                    var arm = Math.min(28, bw * 0.28, bh * 0.28);
+                    var arm = Math.min(30, bw * 0.28, bh * 0.28);
                     ctx.save();
                     ctx.lineCap = "round";
                     ctx.lineJoin = "round";
-                    ctx.strokeStyle = "rgba(0, 0, 0, 0.35)";
+
+                    // Soft accent glow around brackets while analyzing
+                    if (root.isWorking) {
+                        var glowGrad = ctx.createLinearGradient(
+                            bx + bw * (root.loadSweep - 0.3), by,
+                            bx + bw * (root.loadSweep + 0.5), by + bh
+                        );
+                        glowGrad.addColorStop(0.0, root._colorRgba(cBlue, 0.55));
+                        glowGrad.addColorStop(0.5, root._colorRgba(cMauve, 0.65));
+                        glowGrad.addColorStop(1.0, root._colorRgba(cTeal, 0.55));
+                        ctx.strokeStyle = glowGrad;
+                        ctx.lineWidth = 11.0;
+                        ctx.globalAlpha = root.frameOpacity * 0.65;
+                        _drawCorners(ctx, bx, by, bw, bh, rad, arm);
+                    }
+
+                    ctx.strokeStyle = "rgba(0, 0, 0, 0.36)";
                     ctx.lineWidth = 7.5;
                     ctx.globalAlpha = root.frameOpacity;
                     _drawCorners(ctx, bx, by, bw, bh, rad, arm);
@@ -565,14 +880,16 @@ PluginWindow {
                     ctx.restore();
                 }
 
+                // --- Hovered OCR word subtle highlight ---
                 if (!root.drawing && root.hoveredWordIdx >= 0 && root.hoveredWordIdx < root.words.length) {
                     var hw = root.words[root.hoveredWordIdx];
                     ctx.save();
-                    ctx.fillStyle = "rgba(137, 180, 250, 0.18)";
+                    ctx.fillStyle = root._colorRgba(cBlue, 0.20);
                     ctx.fillRect(hw.rx * width - 2, hw.ry * height - 1, hw.rw * width + 4, hw.rh * height + 2);
                     ctx.restore();
                 }
 
+                // --- Live Text selection boxes + handles ---
                 if (root.selectedWordIds.length > 0 && root.words.length > 0) {
                     ctx.save();
                     var segs = [];
@@ -598,7 +915,7 @@ PluginWindow {
                         }
                     }
 
-                    ctx.fillStyle = "rgba(137, 180, 250, 0.38)";
+                    ctx.fillStyle = root._colorRgba(cBlue, 0.38);
                     for (var gi = 0; gi < segs.length; gi++) {
                         var sg = segs[gi];
                         var rw = Math.max(4, sg.x2 - sg.x1);
@@ -621,7 +938,7 @@ PluginWindow {
                     var firstW = root.words[root.selectedWordIds[0]];
                     var lastW = root.words[root.selectedWordIds[root.selectedWordIds.length - 1]];
                     if (firstW && lastW) {
-                        ctx.fillStyle = "#89b4fa";
+                        ctx.fillStyle = String(cBlue);
                         var fx = firstW.rx * width - 2, fy = firstW.ry * height - 2, fh = firstW.rh * height + 4;
                         ctx.fillRect(fx, fy, 2.5, fh);
                         ctx.beginPath(); ctx.arc(fx + 1.25, fy + fh + 5, 5.5, 0, Math.PI * 2); ctx.fill();
@@ -633,28 +950,48 @@ PluginWindow {
                     ctx.restore();
                 }
 
+                // --- Luminous smooth freehand circling stroke ---
                 if (root.strokePoints.length >= 2 && root.strokeOpacity > 0.01) {
                     var pts = root.strokePoints;
+                    var p0 = pts[0];
+                    var pLast = pts[pts.length - 1];
                     ctx.save();
                     ctx.lineCap = "round";
                     ctx.lineJoin = "round";
 
-                    ctx.strokeStyle = "#89b4fa";
-                    ctx.globalAlpha = root.strokeOpacity * 0.34;
+                    var strokeGrad = ctx.createLinearGradient(p0.x, p0.y, pLast.x + 1, pLast.y + 1);
+                    strokeGrad.addColorStop(0.0, String(cTeal));
+                    strokeGrad.addColorStop(0.5, String(cBlue));
+                    strokeGrad.addColorStop(1.0, String(cMauve));
+
+                    ctx.strokeStyle = strokeGrad;
+                    ctx.globalAlpha = root.strokeOpacity * 0.36;
                     ctx.lineWidth = 18;
                     _traceSmoothPath(ctx, pts); ctx.stroke();
 
                     ctx.strokeStyle = "#ffffff";
-                    ctx.globalAlpha = root.strokeOpacity * 0.42;
-                    ctx.lineWidth = 10;
+                    ctx.globalAlpha = root.strokeOpacity * 0.45;
+                    ctx.lineWidth = 9.5;
                     _traceSmoothPath(ctx, pts); ctx.stroke();
 
                     ctx.strokeStyle = "#ffffff";
                     ctx.globalAlpha = root.strokeOpacity * 0.98;
-                    ctx.lineWidth = 5.2;
+                    ctx.lineWidth = 4.6;
                     _traceSmoothPath(ctx, pts); ctx.stroke();
                     ctx.restore();
                 }
+            }
+
+            function _drawStar4(ctx, cx, cy, r) {
+                var inner = r * 0.24;
+                ctx.beginPath();
+                ctx.moveTo(cx, cy - r);
+                ctx.quadraticCurveTo(cx + inner * 0.45, cy - inner * 0.45, cx + r, cy);
+                ctx.quadraticCurveTo(cx + inner * 0.45, cy + inner * 0.45, cx, cy + r);
+                ctx.quadraticCurveTo(cx - inner * 0.45, cy + inner * 0.45, cx - r, cy);
+                ctx.quadraticCurveTo(cx - inner * 0.45, cy - inner * 0.45, cx, cy - r);
+                ctx.closePath();
+                ctx.fill();
             }
 
             function _traceSmoothPath(ctx, pts) {
@@ -721,8 +1058,7 @@ PluginWindow {
             onPressed: function(mouse) {
                 keyHandler.forceActiveFocus();
                 if (mouse.button === Qt.RightButton) {
-                    if (mainObj) mainObj.closeOverlay();
-                    else root.close();
+                    root.requestClose();
                     return;
                 }
 
@@ -796,6 +1132,7 @@ PluginWindow {
                         movedEnough = true;
                         root.hasFrame = false;
                         root.frameOpacity = 0.0;
+                        root.frameScale = 1.0;
                         root.clearLiveTextSelection();
                         if (mainObj) mainObj.cancelActiveAction();
                     }
@@ -853,7 +1190,7 @@ PluginWindow {
             }
         }
 
-        // Top-left close button
+        // Top-left close button with silky slide-in
         PluginIconButton {
             anchors.top: parent.top
             anchors.left: parent.left
@@ -865,36 +1202,63 @@ PluginWindow {
             cornerRadius: size / 2
             accentColor: themeObj ? themeObj.base : "#1e1e2e"
             textColor: themeObj ? themeObj.text : "#cdd6f4"
-            opacity: root.drawing ? 0.0 : 1.0
+            opacity: root.drawing ? 0.0 : root.uiEnter
+            scale: 0.86 + 0.14 * root.uiEnter
             z: 5
-            Behavior on opacity { NumberAnimation { duration: 120 } }
-            onClicked: if (mainObj) mainObj.closeOverlay(); else root.close()
+            transform: Translate { y: (1.0 - root.uiEnter) * -18 }
+            Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+            onClicked: root.requestClose()
         }
 
-        // Bottom search bar & SDK round action buttons
+        // Bottom Circle-to-Search bar & round action buttons with smooth slide-up entrance
         RowLayout {
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: plugin ? plugin.s(34) : 34
+            anchors.bottomMargin: plugin ? plugin.s(64) : 64
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: plugin ? plugin.s(10) : 10
-            opacity: root.drawing ? 0.0 : 1.0
+            opacity: root.drawing ? 0.0 : root.uiEnter
+            scale: 0.93 + 0.07 * root.uiEnter
             z: 5
-            Behavior on opacity { NumberAnimation { duration: 130 } }
+            transform: Translate { y: (1.0 - root.uiEnter) * 42 }
+            Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
 
-            PluginInput {
-                id: quickSearchField
-                implicitWidth: Math.min(plugin ? plugin.s(460) : 460, root.width - (plugin ? plugin.s(140) : 140))
+            // Capsule combining Google Lens icon + search field
+            Rectangle {
+                implicitWidth: Math.min(plugin ? plugin.s(472) : 472, root.width - (plugin ? plugin.s(140) : 140))
                 implicitHeight: plugin ? plugin.s(44) : 44
-                cornerRadius: implicitHeight / 2
-                fontPixelSize: plugin ? plugin.s(13) : 13
-                baseColor: themeObj ? themeObj.base : "#1e1e2e"
-                textColor: themeObj ? themeObj.text : "#cdd6f4"
-                subTextColor: themeObj ? themeObj.subtext1 : "#bac2de"
-                placeholderText: plugin ? plugin.t("overlay.capsuleHint", "Circle to search or double-click text...") : "Circle to search or double-click text..."
-                onAccepted: {
-                    if (mainObj && text.trim() !== "") {
-                        mainObj.searchWebTextFloating(text.trim(), -1, root.screenName);
-                        mainObj.closeOverlay();
+                radius: implicitHeight / 2
+                color: themeObj ? themeObj.base : "#1e1e2e"
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: plugin ? plugin.s(14) : 14
+                    anchors.rightMargin: plugin ? plugin.s(6) : 6
+                    spacing: plugin ? plugin.s(4) : 4
+
+                    LensIcon {
+                        size: plugin ? plugin.s(18) : 18
+                        theme: root.themeObj
+                        pulsing: root.isWorking
+                    }
+
+                    PluginInput {
+                        id: quickSearchField
+                        Layout.fillWidth: true
+                        implicitHeight: plugin ? plugin.s(40) : 40
+                        cornerRadius: implicitHeight / 2
+                        fontPixelSize: plugin ? plugin.s(13) : 13
+                        baseColor: "transparent"
+                        borderColor: "transparent"
+                        accentColor: "transparent"
+                        textColor: themeObj ? themeObj.text : "#cdd6f4"
+                        subTextColor: themeObj ? themeObj.subtext1 : "#bac2de"
+                        placeholderText: plugin ? plugin.t("overlay.capsuleHint", "Circle to search or double-click text...") : "Circle to search or double-click text..."
+                        onAccepted: {
+                            if (mainObj && text.trim() !== "") {
+                                mainObj.searchWebTextFloating(text.trim(), -1, root.screenName);
+                                root.requestClose();
+                            }
+                        }
                     }
                 }
             }
@@ -935,9 +1299,16 @@ PluginWindow {
             }
         }
 
-        // Floating Live Text action pill right above highlighted words
+        // Floating Live Text action pill right above highlighted words (smooth fade + spring scale)
         PluginCard {
-            visible: root.selectedLiveText !== "" && !root.drawing && !root.hasFrame
+            id: liveTextCard
+            readonly property bool active: root.selectedLiveText !== "" && !root.drawing && !root.hasFrame
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            scale: active ? 1.0 : 0.92
+            Behavior on opacity { NumberAnimation { duration: 170; easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: 240; easing.type: Easing.OutBack } }
+
             baseColor: themeObj ? themeObj.base : "#1e1e2e"
             x: Math.max(12, Math.min(root.width - width - 12, (root.liveSelMinX + root.liveSelMaxX) * 0.5 - width * 0.5))
             y: root.liveSelMinY > 64 ? (root.liveSelMinY - height - 10) : Math.min(root.height - height - 100, root.liveSelMaxY + 14)
@@ -958,6 +1329,20 @@ PluginWindow {
                 }
 
                 PluginButton {
+                    icon: "󰗊"
+                    text: plugin ? plugin.t("action.translate", "Translate") : "Translate"
+                    accentColor: root.hasTranslatePanel
+                        ? (themeObj ? themeObj.mauve : "#cba6f7")
+                        : (themeObj ? themeObj.surface1 : "#45475a")
+                    textColor: root.hasTranslatePanel
+                        ? (themeObj ? themeObj.crust : "#11111b")
+                        : (themeObj ? themeObj.text : "#cdd6f4")
+                    onClicked: {
+                        if (mainObj) mainObj.translateText(root.selectedLiveText, "");
+                    }
+                }
+
+                PluginButton {
                     icon: "󰍉"
                     text: plugin ? plugin.t("action.search", "Search") : "Search"
                     accentColor: themeObj ? themeObj.surface1 : "#45475a"
@@ -965,7 +1350,7 @@ PluginWindow {
                         if (mainObj) {
                             var cx = root.width > 0 ? ((root.liveSelMinX + root.liveSelMaxX) * 0.5 / root.width) : -1;
                             mainObj.searchWebTextFloating(root.selectedLiveText, cx, root.screenName);
-                            mainObj.closeOverlay();
+                            root.requestClose();
                         }
                     }
                 }
@@ -980,11 +1365,263 @@ PluginWindow {
             }
         }
 
-        // Compact loading pill right below the circled frame
+        // Inline translation card directly below (or above) the highlighted text — no browser needed!
+        PluginCard {
+            id: translateCard
+            readonly property bool active: root.hasTranslatePanel
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            scale: active ? 1.0 : 0.94
+            Behavior on opacity { NumberAnimation { duration: 190; easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutBack } }
+
+            baseColor: themeObj ? themeObj.base : "#1e1e2e"
+            width: Math.min(plugin ? plugin.s(436) : 436, root.width - (plugin ? plugin.s(28) : 28))
+            implicitHeight: Math.min(plugin ? plugin.s(300) : 300, translateCol.implicitHeight + (plugin ? plugin.s(24) : 24))
+            height: implicitHeight
+            x: Math.max(14, Math.min(root.width - width - 14, (root.liveSelMinX + root.liveSelMaxX) * 0.5 - width * 0.5))
+            y: {
+                var belowY = root.liveSelMaxY + 18;
+                var bottomLimit = root.height - (plugin ? plugin.s(126) : 126);
+                if (belowY + height <= bottomLimit) return belowY;
+                var aboveY = liveTextCard.y - height - 10;
+                if (aboveY >= 16) return aboveY;
+                return Math.max(16, Math.min(bottomLimit - height, belowY));
+            }
+            z: 8
+
+            ColumnLayout {
+                id: translateCol
+                anchors.fill: parent
+                anchors.margins: plugin ? plugin.s(12) : 12
+                spacing: plugin ? plugin.s(8) : 8
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: plugin ? plugin.s(6) : 6
+
+                    PluginIcon {
+                        text: "󰗊"
+                        font.pixelSize: plugin ? plugin.s(15) : 15
+                        color: themeObj ? themeObj.mauve : "#cba6f7"
+                    }
+
+                    PluginText {
+                        Layout.fillWidth: true
+                        text: root.isTranslating
+                            ? (plugin ? plugin.t("status.translating", "Translating...") : "Translating...")
+                            : (root.translatedSrc !== "" && root.translatedDst !== ""
+                                ? (root.translatedSrc + " → " + root.translatedDst)
+                                : (plugin ? plugin.t("action.translate", "Translation") : "Translation"))
+                        textFormat: Text.PlainText
+                        font.pixelSize: plugin ? plugin.s(11) : 11
+                        font.bold: true
+                        color: themeObj ? themeObj.subtext0 : "#a6adc8"
+                    }
+
+                    PluginIconButton {
+                        visible: !root.isTranslating && root.translatedText !== ""
+                        icon: "󰆏"
+                        size: plugin ? plugin.s(26) : 26
+                        iconFontSize: plugin ? plugin.s(13) : 13
+                        accentColor: themeObj ? themeObj.surface1 : "#45475a"
+                        textColor: themeObj ? themeObj.text : "#cdd6f4"
+                        onClicked: {
+                            if (mainObj && root.translatedText !== "") {
+                                mainObj.recordLiveTextCopy(root.translatedText);
+                                root.showToast(plugin ? plugin.t("popup.copied", "Copied!") : "Copied!");
+                            }
+                        }
+                    }
+
+                    PluginIconButton {
+                        icon: "󰅖"
+                        size: plugin ? plugin.s(26) : 26
+                        iconFontSize: plugin ? plugin.s(12) : 12
+                        accentColor: themeObj ? themeObj.surface1 : "#45475a"
+                        textColor: themeObj ? themeObj.subtext0 : "#a6adc8"
+                        onClicked: if (mainObj) mainObj.clearTranslation()
+                    }
+                }
+
+                // Target language strip (scroll with wheel or drag, click to translate immediately)
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: plugin ? plugin.s(30) : 30
+                    radius: plugin ? plugin.s(8) : 8
+                    color: themeObj ? themeObj.surface0 : "#313244"
+
+                    Flickable {
+                        id: trLangFlick
+                        anchors.fill: parent
+                        anchors.leftMargin: plugin ? plugin.s(4) : 4
+                        anchors.rightMargin: plugin ? plugin.s(4) : 4
+                        contentWidth: trLangRow.implicitWidth
+                        contentHeight: height
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        flickableDirection: Flickable.HorizontalFlick
+
+                        WheelHandler {
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: function(event) {
+                                var maxScroll = Math.max(0, trLangFlick.contentWidth - trLangFlick.width);
+                                if (maxScroll <= 0) return;
+                                var delta = Math.abs(event.angleDelta.x) > Math.abs(event.angleDelta.y)
+                                    ? event.angleDelta.x
+                                    : event.angleDelta.y;
+                                trLangFlick.contentX = Math.max(0, Math.min(maxScroll, trLangFlick.contentX - delta * 0.45));
+                                event.accepted = true;
+                            }
+                        }
+
+                        Row {
+                            id: trLangRow
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: plugin ? plugin.s(4) : 4
+
+                            Repeater {
+                                model: root._translateLangs
+
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    readonly property bool activeLang: root.translatedDst !== ""
+                                        && root.translatedDst.toLowerCase() === modelData.code.toLowerCase()
+                                    width: trChipLbl.implicitWidth + (plugin ? plugin.s(14) : 14)
+                                    height: plugin ? plugin.s(22) : 22
+                                    radius: plugin ? plugin.s(6) : 6
+                                    color: activeLang
+                                        ? (themeObj ? themeObj.mauve : "#cba6f7")
+                                        : (trChipMouse.containsMouse
+                                            ? (themeObj ? themeObj.surface1 : "#45475a")
+                                            : "transparent")
+
+                                    Behavior on color { ColorAnimation { duration: 110 } }
+
+                                    PluginText {
+                                        id: trChipLbl
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        textFormat: Text.PlainText
+                                        font.pixelSize: plugin ? plugin.s(10.5) : 10.5
+                                        font.bold: activeLang
+                                        color: activeLang
+                                            ? (themeObj ? themeObj.crust : "#11111b")
+                                            : (trChipMouse.containsMouse
+                                                ? (themeObj ? themeObj.text : "#cdd6f4")
+                                                : (themeObj ? themeObj.subtext0 : "#a6adc8"))
+                                    }
+
+                                    MouseArea {
+                                        id: trChipMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (mainObj && root.selectedLiveText !== "") {
+                                                mainObj.translateText(root.selectedLiveText, modelData.code);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Progress bar while translating
+                Item {
+                    visible: root.isTranslating
+                    Layout.fillWidth: true
+                    implicitHeight: plugin ? plugin.s(22) : 22
+                    clip: true
+
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        height: 3
+                        radius: 2
+                        color: themeObj ? themeObj.surface1 : "#45475a"
+
+                        Rectangle {
+                            id: trSweepBar
+                            height: parent.height
+                            width: parent.width * 0.42
+                            radius: 2
+                            property real pos: 0.0
+                            x: (parent.width - width) * pos
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: themeObj ? themeObj.teal : "#94e2d5" }
+                                GradientStop { position: 0.5; color: themeObj ? themeObj.blue : "#89b4fa" }
+                                GradientStop { position: 1.0; color: themeObj ? themeObj.mauve : "#cba6f7" }
+                            }
+                            SequentialAnimation {
+                                running: root.isTranslating
+                                loops: Animation.Infinite
+                                NumberAnimation { target: trSweepBar; property: "pos"; from: 0.0; to: 1.0; duration: 680; easing.type: Easing.InOutSine }
+                                NumberAnimation { target: trSweepBar; property: "pos"; from: 1.0; to: 0.0; duration: 680; easing.type: Easing.InOutSine }
+                            }
+                        }
+                    }
+                }
+
+                // Error notice
+                PluginText {
+                    visible: !root.isTranslating && root.translateErr !== ""
+                    Layout.fillWidth: true
+                    text: root.translateErr
+                    textFormat: Text.PlainText
+                    font.pixelSize: plugin ? plugin.s(12) : 12
+                    wrapMode: Text.WordWrap
+                    color: themeObj ? themeObj.red : "#f38ba8"
+                }
+
+                // Scrollable translated text body
+                Flickable {
+                    id: trFlick
+                    visible: !root.isTranslating && root.translatedText !== ""
+                    Layout.fillWidth: true
+                    implicitHeight: Math.min(plugin ? plugin.s(180) : 180, trBodyText.implicitHeight)
+                    contentWidth: width
+                    contentHeight: trBodyText.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    WheelHandler {
+                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                        onWheel: function(event) {
+                            var maxY = Math.max(0, trFlick.contentHeight - trFlick.height);
+                            if (maxY <= 0) return;
+                            trFlick.contentY = Math.max(0, Math.min(maxY, trFlick.contentY - event.angleDelta.y * 0.45));
+                            event.accepted = true;
+                        }
+                    }
+
+                    PluginText {
+                        id: trBodyText
+                        width: parent.width
+                        text: root.translatedText
+                        textFormat: Text.PlainText
+                        font.pixelSize: plugin ? plugin.s(13) : 13
+                        wrapMode: Text.WordWrap
+                        color: themeObj ? themeObj.text : "#cdd6f4"
+                    }
+                }
+            }
+        }
+
+        // Compact loading pill right below the circled frame (smooth fade + gradient sweep)
         Rectangle {
-            visible: root.isWorking && root.hasFrame
+            readonly property bool active: root.isWorking && root.hasFrame
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            scale: active ? 1.0 : 0.92
+            Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: 240; easing.type: Easing.OutBack } }
+
             z: 6
-            width: Math.max(plugin ? plugin.s(220) : 220, workingRow.implicitWidth + (plugin ? plugin.s(28) : 28))
+            width: Math.max(plugin ? plugin.s(228) : 228, workingRow.implicitWidth + (plugin ? plugin.s(28) : 28))
             height: plugin ? plugin.s(40) : 40
             radius: height / 2
             color: themeObj ? themeObj.base : "#1e1e2e"
@@ -999,8 +1636,16 @@ PluginWindow {
                 anchors.centerIn: parent
                 spacing: plugin ? plugin.s(8) : 8
 
+                LensIcon {
+                    visible: root.circleMode !== "ocr"
+                    size: plugin ? plugin.s(16) : 16
+                    theme: root.themeObj
+                    pulsing: true
+                }
+
                 PluginIcon {
-                    text: root.circleMode === "ocr" ? "󰊄" : "󰋯"
+                    visible: root.circleMode === "ocr"
+                    text: "󰊄"
                     font.pixelSize: plugin ? plugin.s(15) : 15
                     color: themeObj ? themeObj.blue : "#89b4fa"
                 }
@@ -1018,15 +1663,26 @@ PluginWindow {
             Rectangle {
                 anchors.bottom: parent.bottom
                 height: 2.5
-                width: parent.width * 0.38
+                width: parent.width * 0.42
                 x: (parent.width - width) * root.loadSweep
-                color: themeObj ? themeObj.blue : "#89b4fa"
+                gradient: Gradient {
+                    orientation: Gradient.Horizontal
+                    GradientStop { position: 0.0; color: themeObj ? themeObj.teal : "#94e2d5" }
+                    GradientStop { position: 0.5; color: themeObj ? themeObj.blue : "#89b4fa" }
+                    GradientStop { position: 1.0; color: themeObj ? themeObj.mauve : "#cba6f7" }
+                }
             }
         }
 
-        // Compact QR result pill right below the frame when a QR code is decoded locally
+        // Compact QR result pill right below the frame (smooth fade + spring scale)
         PluginCard {
-            visible: root.qrResult !== "" && !root.isWorking && root.hasFrame
+            readonly property bool active: root.qrResult !== "" && !root.isWorking && root.hasFrame
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            scale: active ? 1.0 : 0.92
+            Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutBack } }
+
             z: 7
             baseColor: themeObj ? themeObj.base : "#1e1e2e"
             implicitWidth: qrPillRow.implicitWidth + (plugin ? plugin.s(24) : 24)
@@ -1073,16 +1729,22 @@ PluginWindow {
                     onClicked: {
                         if (mainObj) {
                             mainObj.openExternalUrl(root.qrResult);
-                            mainObj.closeOverlay();
+                            root.requestClose();
                         }
                     }
                 }
             }
         }
 
-        // Toast pill
+        // Toast pill with silky slide & fade
         PluginCard {
-            visible: root.toastMessage !== ""
+            readonly property bool active: root.toastMessage !== ""
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            scale: active ? 1.0 : 0.92
+            Behavior on opacity { NumberAnimation { duration: 170; easing.type: Easing.OutCubic } }
+            Behavior on scale { NumberAnimation { duration: 240; easing.type: Easing.OutBack } }
+
             z: 9
             anchors.bottom: parent.bottom
             anchors.bottomMargin: plugin ? plugin.s(96) : 96

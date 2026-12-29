@@ -39,10 +39,10 @@ Popup {
                 Layout.fillWidth: true
                 spacing: plugin.s(8)
 
-                PluginIcon {
-                    text: "󰋯"
-                    font.pixelSize: plugin.s(18)
-                    color: themeObj ? themeObj.mauve : "#cba6f7"
+                LensIcon {
+                    size: plugin.s(20)
+                    theme: root.themeObj
+                    pulsing: !!(mainObj && mainObj.busy)
                 }
 
                 ColumnLayout {
@@ -204,6 +204,7 @@ Popup {
                     }
 
                     Flickable {
+                        id: langFlick
                         Layout.fillWidth: true
                         implicitHeight: plugin.s(24)
                         contentWidth: langChipsRow.implicitWidth
@@ -211,6 +212,20 @@ Popup {
                         clip: true
                         boundsBehavior: Flickable.StopAtBounds
                         flickableDirection: Flickable.HorizontalFlick
+
+                        WheelHandler {
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: function(event) {
+                                var maxScroll = Math.max(0, langFlick.contentWidth - langFlick.width);
+                                if (maxScroll <= 0) return;
+                                var delta = Math.abs(event.angleDelta.x) > Math.abs(event.angleDelta.y)
+                                    ? event.angleDelta.x
+                                    : event.angleDelta.y;
+                                var step = -delta * 0.45;
+                                langFlick.contentX = Math.max(0, Math.min(maxScroll, langFlick.contentX + step));
+                                event.accepted = true;
+                            }
+                        }
 
                         Row {
                             id: langChipsRow
@@ -228,7 +243,11 @@ Popup {
                                     radius: plugin.s(6)
                                     color: selected
                                         ? (themeObj ? themeObj.surface1 : "#45475a")
-                                        : "transparent"
+                                        : (chipMouse.containsMouse
+                                            ? (themeObj ? Qt.alpha(themeObj.surface1, 0.55) : "#45475a88")
+                                            : "transparent")
+
+                                    Behavior on color { ColorAnimation { duration: 110 } }
 
                                     PluginText {
                                         id: langTxt
@@ -239,11 +258,15 @@ Popup {
                                         font.bold: selected
                                         color: selected
                                             ? (themeObj ? themeObj.blue : "#89b4fa")
-                                            : (themeObj ? themeObj.subtext0 : "#a6adc8")
+                                            : (chipMouse.containsMouse
+                                                ? (themeObj ? themeObj.text : "#cdd6f4")
+                                                : (themeObj ? themeObj.subtext0 : "#a6adc8"))
                                     }
 
                                     MouseArea {
+                                        id: chipMouse
                                         anchors.fill: parent
+                                        hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: if (mainObj) mainObj.setOcrLang(modelData)
                                     }

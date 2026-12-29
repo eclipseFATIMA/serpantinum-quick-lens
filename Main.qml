@@ -27,6 +27,25 @@ PluginMain {
     }
     readonly property bool autoOpenQr: plugin ? !!plugin.setting("autoOpenQr", false) : false
     readonly property bool notifyResults: plugin ? !!plugin.setting("notifyResults", true) : true
+    readonly property string openHotkey: plugin ? String(plugin.setting("openHotkey", "") || "").trim() : ""
+    readonly property string translateTarget: plugin ? String(plugin.setting("translateTarget", "auto") || "auto").trim() : "auto"
+
+    // Inline translation state
+    property bool translating: false
+    property string translatedText: ""
+    property string translatedSrcLang: ""
+    property string translatedDstLang: ""
+    property string translateError: ""
+    property int _translateToken: 0
+
+    // Global hotkey state
+    property string hotkeyWm: ""
+    property string hotkeyConfigPath: ""
+    property bool hotkeySupported: true
+    property string hotkeyCommand: "serpantinum ipc call plugins call eclipsefatima.quick-lens circleSearch visual"
+    property string hotkeyStatus: ""
+    property bool hotkeyError: false
+    property bool hotkeyBusy: false
 
     // Discovered tools & languages
     property var availableLangs: ["eng"]
@@ -95,6 +114,55 @@ PluginMain {
     function setOcrLang(lang) {
         if (!plugin || !lang) return;
         plugin.setSetting("ocrLang", String(lang));
+    }
+
+    function refreshHotkeyInfo() {
+        if (!plugin || !canExec || _unloading) return;
+        plugin.exec(["python3", _backendPath(), "hotkey-info"], function(code, stdout) {
+            if (_unloading || code !== 0 || !stdout) return;
+            try {
+                var data = JSON.parse(stdout.trim());
+                if (data && data.ok) {
+                    hotkeyWm = String(data.wm || "");
+                    hotkeyConfigPath = String(data.configPath || "");
+                    hotkeySupported = !!data.supported;
+                    if (data.command) hotkeyCommand = String(data.command);
+                }
+            } catch (e) {}
+        });
+    }
+
+    function applyHotkey(combo) {
+        if (!plugin) return;
+        var clean = String(combo || "").trim();
+        if (!canExec) {
+            hotkeyError = true;
+            hotkeyStatus = _t("error.noExec", "Command execution permission is required.");
+            return;
+        }
+        hotkeyBusy = true;
+        hotkeyError = false;
+        hotkeyStatus = "";
+        plugin.exec(["python3", _backendPath(), "set-hotkey", "--combo", clean], function(code, stdout) {
+            if (_unloading) return;
+            hotkeyBusy = false;
+            var data = null;
+            try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
+            if (code !== 0 || !data || !data.ok) {
+                hotkeyError = true;
+                hotkeyStatus = (data && data.error) ? String(data.error) : _t("settings.hotkeyFailed", "Could not update compositor keybinds.");
+                return;
+            }
+            hotkeyWm = String(data.wm || hotkeyWm);
+            hotkeyConfigPath = String(data.configPath || hotkeyConfigPath);
+            plugin.setSetting("openHotkey", String(data.combo || ""));
+            hotkeyError = false;
+            if (data.combo) {
+                hotkeyStatus = _t("settings.hotkeySaved", "Shortcut applied");
+            } else {
+                hotkeyStatus = _t("settings.hotkeyCleared", "Shortcut removed");
+            }
+        });
     }
 
     function refreshCapabilities() {
@@ -167,10 +235,58 @@ PluginMain {
         _activeActionCallback = null;
         _pendingActionSpec = null;
         overlayWorking = false;
+        clearTranslation();
         if (actionProc.running) {
             _actionStopping = true;
             actionProc.signal(15);
         }
+    }
+
+    function clearTranslation() {
+        _translateToken++;
+        translating = false;
+        translatedText = "";
+        translatedSrcLang = "";
+        translatedDstLang = "";
+        translateError = "";
+    }
+
+    function translateText(text, overrideTarget) {
+        var clean = String(text || "").trim();
+        if (!plugin || clean === "" || _unloading) return;
+        if (!canExec) {
+            translateError = _t("error.noExec", "Command execution permission is required.");
+            return;
+        }
+        if (!canNetwork) {
+            translateError = _t("error.noNetwork", "Network permission is required to translate text.");
+            return;
+        }
+        var tok = ++_translateToken;
+        var tgt = String(overrideTarget || translateTarget || "auto").trim();
+        translating = true;
+        translateError = "";
+        translatedText = "";
+        var argv = [
+            "python3", _backendPath(), "translate",
+            "--text", clean,
+            "--target", tgt,
+            "--ui-lang", _uiLocale()
+        ];
+        plugin.exec(argv, function(code, stdout) {
+            if (_unloading || tok !== _translateToken) return;
+            translating = false;
+            var data = null;
+            try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
+            if (code !== 0 || !data || !data.ok || !data.translated) {
+                translateError = (data && data.error) ? String(data.error) : _t("error.translateFailed", "Could not translate text.");
+                return;
+            }
+            translatedText = String(data.translated);
+            translatedSrcLang = String(data.sourceLang || "").toUpperCase();
+            translatedDstLang = String(data.targetLang || "").toUpperCase();
+            translateError = "";
+        });
     }
 
     function _startActionSpec(spec) {
@@ -527,7 +643,8 @@ PluginMain {
             "--lang", ocrLang || "eng",
             "--engine", visualEngine,
             "--hl", _uiLocale(),
-            "--slurp"
+            "--slurp",
+            "--profile-dir", _cacheDir() + "/lens-profile"
         ];
         if (_cacheDir() !== "") argv.push("--cache-dir", _cacheDir());
         if (mode === "visual" && visualUpload && canNetwork && hasZbar) argv.push("--allow-upload");
@@ -547,7 +664,7 @@ PluginMain {
             justSucceeded = true;
             successBadgeTimer.restart();
             if (kind === "visual" && data.url) {
-                openFloatingApp(data.url, -1, "");
+                if (!data.opened) openFloatingApp(data.url, -1, "");
                 if (data.method === "clipboard" && notifyResults && plugin) {
                     plugin.notify(_t("notify.visualTitle", "Visual search"), _t("notify.visualPaste", "Image copied — press Ctrl+V"), { icon: "edit-find" });
                 }
@@ -584,8 +701,8 @@ PluginMain {
             if (files[k]) paths.push(String(files[k]));
         }
         frozenFiles = ({});
-        if (paths.length > 0 && canExec && plugin) {
-            plugin.exec(["rm", "-f"].concat(paths), null);
+        if (paths.length > 0 && canExec && plugin && _cacheDir() !== "") {
+            plugin.exec(["python3", _backendPath(), "cleanup", "--cache-dir", _cacheDir()].concat(paths), null);
         }
     }
 
@@ -687,11 +804,19 @@ PluginMain {
         }
     }
 
-    onCanExecChanged: if (canExec && !_capsLoaded) refreshCapabilities()
+    onCanExecChanged: {
+        if (canExec) {
+            if (!_capsLoaded) refreshCapabilities();
+            refreshHotkeyInfo();
+        }
+    }
 
     onLoaded: {
         _loadHistory();
-        if (canExec) refreshCapabilities();
+        if (canExec) {
+            refreshCapabilities();
+            refreshHotkeyInfo();
+        }
     }
 
     onUnloading: {
