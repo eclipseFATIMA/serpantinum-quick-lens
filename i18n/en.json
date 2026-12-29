@@ -1,6 +1,6 @@
 {
   "name": "Quick Lens",
-  "description": "Circle to search, Live Text OCR, and QR scanner for Wayland with interactive multi-line text selection and a movable Google Lens popup.",
+  "description": "Circle to search, Live Text OCR, and local QR scanner for Wayland with a movable Google Lens popup. Local clipboard mode by default; optional auto-upload uses tmpfiles.org (60-minute expiry).",
   "menu": {
     "circleSearch": "Circle to search",
     "grabText": "Grab screen text (OCR)",
@@ -14,7 +14,7 @@
     "history": "Recent captures",
     "clear": "Clear",
     "copied": "Copied!",
-    "empty": "Circle anything on screen or double-click any text to highlight and copy (Ctrl+C), scan QR codes, or see instant search results right on your desktop."
+    "empty": "Circle anything on screen or double-click any text to highlight and copy (Ctrl+C), scan QR codes locally, or open visual search."
   },
   "action": {
     "ocr": "Grab text",
@@ -28,27 +28,13 @@
   "overlay": {
     "brandTitle": "Quick Lens",
     "capsuleHint": "Circle to search or double-click text...",
-    "capsuleOcr": "Circle text to copy · Esc to close",
-    "modeOcr": "Text",
-    "modeQr": "QR",
-    "modeSearchText": "Search text",
-    "modeVisual": "Visual search",
-    "hintCircle": "Circle anything to search · Double-click text to highlight (Ctrl+C) · Esc to close"
-  },
-  "sheet": {
-    "addSearch": "Add to your search",
-    "searching": "Searching...",
-    "imageCopied": "Image copied",
-    "qrFound": "QR code detected",
-    "textFound": "Recognized text",
-    "visualMatches": "Visual matches",
-    "webResults": "Web results",
-    "noMatches": "No instant matches returned. Click Lens, Yandex, or Bing above to view full results in your browser."
+    "modeOcr": "Text OCR",
+    "modeVisual": "Google Lens"
   },
   "status": {
     "processing": "Processing selection...",
     "readingText": "Reading text...",
-    "openingLens": "Searching with Google Lens..."
+    "openingLens": "Opening visual search..."
   },
   "tooltip": {
     "idle": "Circle to Search — click to start, right-click for history"
@@ -63,9 +49,9 @@
   },
   "error": {
     "noExec": "Command execution permission is required.",
-    "noNetwork": "Network permission is disabled. Opening browser search instead.",
     "captureFailed": "Could not capture screen.",
     "noCapture": "grim and slurp are required.",
+    "noGrim": "grim is not installed.",
     "noTesseract": "tesseract is not installed.",
     "noZbar": "zbarimg (zbar) is not installed.",
     "emptyOcr": "No text found in the selected area.",
@@ -74,17 +60,17 @@
   },
   "settings": {
     "selectionMode": "Selection style",
-    "selectionModeDesc": "Use the interactive Circle to Search overlay (with Live Text and in-desktop results) or classic grim + slurp rectangle selection.",
+    "selectionModeDesc": "Use the interactive Circle to Search overlay with Live Text or classic grim + slurp rectangle selection.",
     "modeCircle": "Circle to Search overlay",
     "modeSlurp": "Classic slurp rectangle",
     "ocrLang": "OCR language",
     "ocrLangDesc": "Tesseract language code(s), e.g. eng, rus, or eng+rus.",
     "visualEngine": "Visual search engine",
-    "visualEngineDesc": "Default browser handoff engine when clicking external search.",
-    "visualUpload": "Direct visual search upload",
-    "visualUploadDesc": "Uploads the cropped selection to catbox.moe so Google Lens, Yandex, or Bing can open visual matches immediately. Turn off for local clipboard-only mode.",
+    "visualEngineDesc": "Search engine opened for circled images.",
+    "visualUpload": "Temporary auto-upload (tmpfiles.org)",
+    "visualUploadDesc": "Off by default (copies image locally for Ctrl+V). When enabled, uploads non-QR crops to tmpfiles.org (auto-deleted after 60 minutes) so visual matches open immediately.",
     "textSearchEngine": "Text search engine",
-    "textSearchEngineDesc": "Browser search engine for text queries.",
+    "textSearchEngineDesc": "Search engine used for text queries.",
     "autoOpenQr": "Auto-open QR links",
     "autoOpenQrDesc": "Automatically open http(s) URLs decoded from QR codes in your browser.",
     "notifyResults": "Show notifications",
