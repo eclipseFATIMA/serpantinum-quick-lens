@@ -26,7 +26,7 @@
     "openLink": "Открыть ссылку"
   },
   "overlay": {
-    "brandTitle": "Экранная лупа",
+    "brandTitle": "Quick Lens",
     "capsuleHint": "Обведите объект или дважды кликните по тексту...",
     "capsuleOcr": "Обведите текст для копирования · Esc — выход",
     "modeOcr": "Текст",
