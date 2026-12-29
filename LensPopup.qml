@@ -39,10 +39,10 @@ Popup {
                 Layout.fillWidth: true
                 spacing: plugin.s(8)
 
-                LensIcon {
-                    size: plugin.s(20)
-                    theme: root.themeObj
-                    pulsing: !!(mainObj && mainObj.busy)
+                PluginIcon {
+                    text: "󰧶"
+                    font.pixelSize: plugin.s(19)
+                    color: themeObj ? themeObj.mauve : "#cba6f7"
                 }
 
                 ColumnLayout {

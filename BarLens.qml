@@ -26,13 +26,8 @@ BarFace {
         if (root.isPreview || !mainObj) return;
         mainObj.startCapture("visual", false);
     }
-    onRightClicked: root.togglePopup("lens")
+    onRightClicked: if (!root.isPreview) root.togglePopup("lens")
     onMiddleClicked: if (mainObj && !root.isPreview) mainObj.startCapture("ocr", true)
-
-    HoverHandler {
-        id: barHover
-        enabled: !root.isPreview
-    }
 
     Grid {
         columns: root.isVertical ? 1 : (isBusy ? 2 : 1)
@@ -40,21 +35,20 @@ BarFace {
         horizontalItemAlignment: Grid.AlignHCenter
         verticalItemAlignment: Grid.AlignVCenter
 
-        Item {
-            width: root.s(root.isCompact ? 16 : 18)
-            height: root.s(root.isCompact ? 16 : 18)
-            scale: barHover.hovered ? 1.12 : 1.0
-            Behavior on scale { NumberAnimation { duration: 220; easing.type: Easing.OutBack } }
-
-            LensIcon {
-                anchors.centerIn: parent
-                size: parent.width
-                theme: root.themeObj
-                monochrome: root.hasError || root.justDone
-                tintColor: root.hasError
-                    ? (root.themeObj ? root.themeObj.red : "#f38ba8")
-                    : (root.themeObj ? root.themeObj.green : "#a6e3a1")
-                pulsing: root.isBusy
+        // Monochrome Nerd Font Google Lens icon (nf-md-google_lens U+F09F6) matching the shell's bar modules
+        PluginIcon {
+            text: {
+                if (hasError) return "󰀦";
+                if (justDone) return "󰄬";
+                return "󰧶";
+            }
+            font.pixelSize: root.s(root.isCompact ? 15 : 16)
+            color: {
+                if (!themeObj) return "#cdd6f4";
+                if (hasError) return themeObj.red;
+                if (justDone) return themeObj.green;
+                if (isBusy) return themeObj.mauve;
+                return themeObj.text;
             }
         }
 
@@ -63,7 +57,7 @@ BarFace {
             text: "…"
             font.pixelSize: root.s(12)
             font.bold: true
-            color: root.themeObj ? root.themeObj.mauve : "#cba6f7"
+            color: themeObj ? themeObj.mauve : "#cba6f7"
         }
     }
 }

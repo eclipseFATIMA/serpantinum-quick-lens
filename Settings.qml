@@ -1,13 +1,13 @@
 import QtQuick
 import QtQuick.Layouts
 import qs.sdk
+import qs.reusables
 
 SettingsPage {
     id: root
 
     readonly property var mainObj: plugin ? plugin.main : null
     readonly property var themeObj: plugin ? plugin.theme : null
-    readonly property real radiusVal: themeObj ? themeObj.borderRadius : 10
 
     property bool recording: false
     property bool cmdCopied: false
@@ -46,7 +46,6 @@ SettingsPage {
 
     // Map Qt key / Cyrillic layout character to canonical XKB key name
     function _qtKeyToName(key, text) {
-        // Ignore standalone modifier keys
         if (key === Qt.Key_Shift || key === Qt.Key_Control || key === Qt.Key_Alt ||
             key === Qt.Key_Meta || key === Qt.Key_Super_L || key === Qt.Key_Super_R ||
             key === Qt.Key_AltGr || key === Qt.Key_CapsLock || key === Qt.Key_NumLock ||
@@ -54,15 +53,12 @@ SettingsPage {
             return "";
         }
 
-        // Latin A-Z
         if (key >= Qt.Key_A && key <= Qt.Key_Z) {
             return String.fromCharCode(65 + (key - Qt.Key_A));
         }
-        // Digits 0-9
         if (key >= Qt.Key_0 && key <= Qt.Key_9) {
             return String.fromCharCode(48 + (key - Qt.Key_0));
         }
-        // Function keys F1-F12
         if (key >= Qt.Key_F1 && key <= Qt.Key_F12) {
             return "F" + (1 + (key - Qt.Key_F1));
         }
@@ -140,61 +136,24 @@ SettingsPage {
         if (mainObj) mainObj.applyHotkey(combo);
     }
 
-    component SettingRowBox: Rectangle {
-        id: rowBox
-        property string title: ""
-        property string description: ""
-        property color descColor: root.themeObj ? root.themeObj.subtext0 : "#a6adc8"
-        default property alias control: controlHost.data
-
-        Layout.fillWidth: true
-        implicitHeight: rowLayout.implicitHeight + (root.plugin ? root.plugin.s(20) : 20)
-        radius: root.radiusVal
-        color: root.themeObj ? Qt.alpha(root.themeObj.surface1, 0.35) : "#45475a59"
-
-        RowLayout {
-            id: rowLayout
-            anchors.fill: parent
-            anchors.leftMargin: root.plugin ? root.plugin.s(12) : 12
-            anchors.rightMargin: root.plugin ? root.plugin.s(12) : 12
-            anchors.topMargin: root.plugin ? root.plugin.s(10) : 10
-            anchors.bottomMargin: root.plugin ? root.plugin.s(10) : 10
-            spacing: root.plugin ? root.plugin.s(12) : 12
-
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: root.plugin ? root.plugin.s(2) : 2
-
-                PluginText {
-                    Layout.fillWidth: true
-                    text: rowBox.title
-                    textFormat: Text.PlainText
-                    font.pixelSize: root.plugin ? root.plugin.s(12) : 12
-                    font.bold: true
-                    wrapMode: Text.WordWrap
-                }
-
-                PluginText {
-                    Layout.fillWidth: true
-                    visible: rowBox.description !== ""
-                    text: rowBox.description
-                    textFormat: Text.PlainText
-                    font.pixelSize: root.plugin ? root.plugin.s(11) : 11
-                    color: rowBox.descColor
-                    wrapMode: Text.WordWrap
-                }
-            }
-
-            RowLayout {
-                id: controlHost
-                Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
-                spacing: root.plugin ? root.plugin.s(6) : 6
-            }
+    // Separate focusable item so PluginButton's built-in Space/Return key handler never interferes
+    Item {
+        id: keyCatcher
+        width: 0
+        height: 0
+        focus: root.recording
+        Keys.onPressed: function(ev) { root._handleRecordKey(ev); }
+        onActiveFocusChanged: {
+            if (!activeFocus && root.recording) root.recording = false;
         }
     }
 
     // --- 1. Interactive Global Hotkey Binder ---
-    SettingRowBox {
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.openHotkey", "Open shortcut")
         description: {
             if (!mainObj || !mainObj.canExec) {
@@ -214,76 +173,26 @@ SettingsPage {
             var base = root._t("settings.openHotkeyDesc", "Click to record a key or combination that opens Quick Lens anywhere.");
             return wmName !== "" ? (wmName + " · " + base) : base;
         }
-        descColor: (mainObj && mainObj.hotkeyError)
-            ? (root.themeObj ? root.themeObj.red : "#f38ba8")
-            : (root.recording
+
+        PluginButton {
+            visible: !!(mainObj && mainObj.hotkeySupported)
+            enabled: !!(mainObj && mainObj.canExec && !mainObj.hotkeyBusy)
+            icon: root.recording ? "󰌌" : "󰘳"
+            text: root.recording
+                ? root._t("settings.hotkeyPress", "Press keys…")
+                : root._formatCombo(mainObj ? mainObj.openHotkey : "")
+            accentColor: root.recording
                 ? (root.themeObj ? root.themeObj.mauve : "#cba6f7")
-                : (root.themeObj ? root.themeObj.subtext0 : "#a6adc8"))
-
-        // Key-capture button
-        Rectangle {
-            id: keyRecorderBtn
-            focus: root.recording
-            implicitWidth: Math.max(root.plugin ? root.plugin.s(156) : 156, keyRecRow.implicitWidth + (root.plugin ? root.plugin.s(24) : 24))
-            implicitHeight: root.plugin ? root.plugin.s(32) : 32
-            radius: root.radiusVal
-            color: root.recording
-                ? (root.themeObj ? root.themeObj.mauve : "#cba6f7")
-                : (recHover.hovered
-                    ? (root.themeObj ? root.themeObj.surface2 : "#585b70")
-                    : (root.themeObj ? root.themeObj.surface1 : "#45475a"))
-            opacity: (!mainObj || !mainObj.canExec || mainObj.hotkeyBusy) ? 0.5 : 1.0
-
-            Behavior on color { ColorAnimation { duration: 130 } }
-
-            Keys.onPressed: function(ev) { root._handleRecordKey(ev); }
-
-            onActiveFocusChanged: {
-                if (!activeFocus && root.recording) root.recording = false;
-            }
-
-            HoverHandler { id: recHover }
-
-            MouseArea {
-                anchors.fill: parent
-                enabled: !!(mainObj && mainObj.canExec && !mainObj.hotkeyBusy && mainObj.hotkeySupported)
-                cursorShape: Qt.PointingHandCursor
-                onClicked: {
-                    root.recording = !root.recording;
-                    if (root.recording) keyRecorderBtn.forceActiveFocus();
-                }
-            }
-
-            RowLayout {
-                id: keyRecRow
-                anchors.centerIn: parent
-                spacing: root.plugin ? root.plugin.s(6) : 6
-
-                PluginIcon {
-                    text: root.recording ? "󰌌" : "󰘳"
-                    font.pixelSize: root.plugin ? root.plugin.s(14) : 14
-                    color: root.recording
-                        ? (root.themeObj ? root.themeObj.crust : "#11111b")
-                        : (mainObj && mainObj.openHotkey !== ""
-                            ? (root.themeObj ? root.themeObj.mauve : "#cba6f7")
-                            : (root.themeObj ? root.themeObj.subtext0 : "#a6adc8"))
-                }
-
-                PluginText {
-                    text: root.recording
-                        ? root._t("settings.hotkeyPress", "Press keys…")
-                        : root._formatCombo(mainObj ? mainObj.openHotkey : "")
-                    textFormat: Text.PlainText
-                    font.pixelSize: root.plugin ? root.plugin.s(12) : 12
-                    font.bold: true
-                    color: root.recording
-                        ? (root.themeObj ? root.themeObj.crust : "#11111b")
-                        : (root.themeObj ? root.themeObj.text : "#cdd6f4")
-                }
+                : (root.themeObj ? root.themeObj.surface1 : "#45475a")
+            textColor: root.recording
+                ? (root.themeObj ? root.themeObj.crust : "#11111b")
+                : (root.themeObj ? root.themeObj.text : "#cdd6f4")
+            onClicked: {
+                root.recording = !root.recording;
+                if (root.recording) keyCatcher.forceActiveFocus();
             }
         }
 
-        // Clear shortcut button
         PluginIconButton {
             visible: !!(mainObj && mainObj.openHotkey !== "" && !root.recording && mainObj.hotkeySupported)
             enabled: !!(mainObj && mainObj.canExec && !mainObj.hotkeyBusy)
@@ -295,7 +204,6 @@ SettingsPage {
             onClicked: if (mainObj) mainObj.applyHotkey("")
         }
 
-        // Fallback copy command button for unsupported compositors
         PluginButton {
             visible: !!(mainObj && !mainObj.hotkeySupported)
             icon: root.cmdCopied ? "󰄬" : "󰆏"
@@ -314,24 +222,33 @@ SettingsPage {
     }
 
     // --- 2. Selection style ---
-    SettingRowBox {
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.selectionMode", "Selection style")
         description: root._t("settings.selectionModeDesc", "Use the interactive Circle to Search overlay with Live Text or classic grim + slurp rectangle selection.")
 
         PluginDropdown {
             plugin: root.plugin
+            implicitWidth: root.plugin ? root.plugin.s(210) : 210
             settingKey: "selectionMode"
             defaultValue: "circle"
             values: ["circle", "slurp"]
             options: [
-                root._t("settings.modeCircle", "Circle to Search overlay"),
-                root._t("settings.modeSlurp", "Classic slurp rectangle")
+                root._t("settings.modeCircle", "Circle to Search"),
+                root._t("settings.modeSlurp", "Slurp rectangle")
             ]
         }
     }
 
     // --- 3. OCR language ---
-    SettingRowBox {
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.ocrLang", "OCR language")
         description: root._t("settings.ocrLangDesc", "Tesseract language code(s), e.g. eng, rus, or eng+rus.")
 
@@ -342,13 +259,18 @@ SettingsPage {
         }
     }
 
-    // --- 3b. Inline translation target language ---
-    SettingRowBox {
+    // --- 4. Inline translation target language ---
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.translateTarget", "Translation language")
         description: root._t("settings.translateTargetDesc", "Target language for one-click inline text translation (Auto flips between Russian and English).")
 
         PluginDropdown {
             plugin: root.plugin
+            implicitWidth: root.plugin ? root.plugin.s(210) : 210
             settingKey: "translateTarget"
             defaultValue: "auto"
             values: ["auto", "ru", "en", "uk", "de", "fr", "es", "it", "pl", "pt", "tr", "ja", "ko", "zh-CN"]
@@ -371,13 +293,18 @@ SettingsPage {
         }
     }
 
-    // --- 4. Visual search engine ---
-    SettingRowBox {
+    // --- 5. Visual search engine ---
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.visualEngine", "Visual search engine")
         description: root._t("settings.visualEngineDesc", "Search engine opened for circled images.")
 
         PluginDropdown {
             plugin: root.plugin
+            implicitWidth: root.plugin ? root.plugin.s(210) : 210
             settingKey: "visualEngine"
             defaultValue: "lens"
             values: ["lens", "yandex", "bing"]
@@ -385,8 +312,12 @@ SettingsPage {
         }
     }
 
-    // --- 5. Temporary auto-upload ---
-    SettingRowBox {
+    // --- 6. Temporary auto-upload ---
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.visualUpload", "Temporary auto-upload (tmpfiles.org)")
         description: root._t("settings.visualUploadDesc", "Off by default (passes the image directly into the floating Lens window locally without third-party hosting). Enable to upload non-QR crops via tmpfiles.org (auto-deleted after 60 minutes) for non-Chromium browsers.")
 
@@ -397,13 +328,18 @@ SettingsPage {
         }
     }
 
-    // --- 6. Text search engine ---
-    SettingRowBox {
+    // --- 7. Text search engine ---
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.textSearchEngine", "Text search engine")
         description: root._t("settings.textSearchEngineDesc", "Search engine used for text queries.")
 
         PluginDropdown {
             plugin: root.plugin
+            implicitWidth: root.plugin ? root.plugin.s(210) : 210
             settingKey: "textSearchEngine"
             defaultValue: "google"
             values: ["google", "duckduckgo", "yandex"]
@@ -411,8 +347,12 @@ SettingsPage {
         }
     }
 
-    // --- 7. Auto-open QR links ---
-    SettingRowBox {
+    // --- 8. Auto-open QR links ---
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.autoOpenQr", "Auto-open QR links")
         description: root._t("settings.autoOpenQrDesc", "Automatically open http(s) URLs decoded from QR codes in your browser.")
 
@@ -423,8 +363,12 @@ SettingsPage {
         }
     }
 
-    // --- 8. Show notifications ---
-    SettingRowBox {
+    // --- 9. Show notifications ---
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
         title: root._t("settings.notifyResults", "Show notifications")
         description: root._t("settings.notifyResultsDesc", "Show a notification after copying text or scanning a QR code.")
 

@@ -79,7 +79,6 @@ PluginWindow {
     property real exitOpacity: 1.0       // 1 -> 0 over 150ms on graceful close
     property bool closing: false
     property real loadSweep: 0.0
-    property real auroraBreath: 0.0      // Subtle GPU-only ambient edge breathing
     property int _focusRetries: 0
 
     readonly property var _translateLangs: [
@@ -215,14 +214,6 @@ PluginWindow {
             if (mainObj) mainObj.closeOverlay();
             else root.close();
         }
-    }
-
-    // Subtle GPU-only ambient edge glow breathing while overlay stays open
-    SequentialAnimation {
-        running: root.visible && !root.closing
-        loops: Animation.Infinite
-        NumberAnimation { target: root; property: "auroraBreath"; from: 0.0; to: 1.0; duration: 2800; easing.type: Easing.InOutSine }
-        NumberAnimation { target: root; property: "auroraBreath"; from: 1.0; to: 0.0; duration: 2800; easing.type: Easing.InOutSine }
     }
 
     NumberAnimation {
@@ -658,68 +649,7 @@ PluginWindow {
             scale: 1.0 + (1.0 - root.dimProgress) * 0.012
         }
 
-        // GPU-accelerated subtle ambient edge aurora (0% CPU when idle, silky 144Hz breathing)
-        Item {
-            anchors.fill: parent
-            opacity: root.dimProgress * (root.hasFrame ? 0.35 : 1.0)
-            Behavior on opacity { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
-
-            // Bottom ambient glow
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                height: Math.round(parent.height * 0.16)
-                opacity: 0.18 + 0.12 * root.auroraBreath
-                gradient: Gradient {
-                    GradientStop { position: 0.0; color: "transparent" }
-                    GradientStop { position: 1.0; color: themeObj ? themeObj.blue : "#89b4fa" }
-                }
-            }
-
-            // Top ambient glow
-            Rectangle {
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                height: Math.round(parent.height * 0.12)
-                opacity: 0.12 + 0.10 * (1.0 - root.auroraBreath)
-                gradient: Gradient {
-                    GradientStop { position: 0.0; color: themeObj ? themeObj.mauve : "#cba6f7" }
-                    GradientStop { position: 1.0; color: "transparent" }
-                }
-            }
-
-            // Left ambient edge
-            Rectangle {
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                anchors.left: parent.left
-                width: Math.round(parent.width * 0.08)
-                opacity: 0.12 + 0.08 * root.auroraBreath
-                gradient: Gradient {
-                    orientation: Gradient.Horizontal
-                    GradientStop { position: 0.0; color: themeObj ? themeObj.teal : "#94e2d5" }
-                    GradientStop { position: 1.0; color: "transparent" }
-                }
-            }
-
-            // Right ambient edge
-            Rectangle {
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                anchors.right: parent.right
-                width: Math.round(parent.width * 0.08)
-                opacity: 0.12 + 0.08 * (1.0 - root.auroraBreath)
-                gradient: Gradient {
-                    orientation: Gradient.Horizontal
-                    GradientStop { position: 0.0; color: "transparent" }
-                    GradientStop { position: 1.0; color: themeObj ? themeObj.sapphire : "#74c7ec" }
-                }
-            }
-        }
-
-        // Circle-to-Search Aurora Sweep + Sparkles + Frame + Live Text Canvas
+        // Circle-to-Search One-Shot Entrance Sweep + Sparkles + Frame + Live Text Canvas
         Canvas {
             id: drawCanvas
             anchors.fill: parent
@@ -731,8 +661,7 @@ PluginWindow {
                 var cBlue = root.themeObj ? root.themeObj.blue : "#89b4fa";
                 var cMauve = root.themeObj ? root.themeObj.mauve : "#cba6f7";
                 var cTeal = root.themeObj ? root.themeObj.teal : "#94e2d5";
-                var cSapphire = root.themeObj ? root.themeObj.sapphire : "#74c7ec";
-                var palette = [cBlue, cMauve, cTeal, cSapphire];
+                var palette = [cBlue, cMauve, cTeal];
 
                 // Smoothly settled dim scrim
                 var baseDim = 0.19 * root.dimProgress;
@@ -740,7 +669,7 @@ PluginWindow {
                 ctx.fillStyle = "rgba(12, 15, 24, " + dimAlpha.toFixed(3) + ")";
                 ctx.fillRect(0, 0, width, height);
 
-                // --- Multi-layered Circle-to-Search Entrance Sweep & Sparkles ---
+                // --- Multi-layered Circle-to-Search Entrance Sweep & Sparkles (one-shot, 0 CPU when idle) ---
                 if (root.introProgress > 0.001 && root.introProgress < 0.999) {
                     var p = root.introProgress;
                     // Smooth bell-shaped envelope: quick velvety rise, long silky tail
@@ -767,7 +696,7 @@ PluginWindow {
                         width * 0.5, waveCy + height * 0.10, Math.max(width, height) * 0.68
                     );
                     crestGrad.addColorStop(0.0, "rgba(255,255,255," + (env * 0.22).toFixed(3) + ")");
-                    crestGrad.addColorStop(0.42, root._colorRgba(cSapphire, env * 0.22));
+                    crestGrad.addColorStop(0.42, root._colorRgba(cBlue, env * 0.22));
                     crestGrad.addColorStop(0.76, root._colorRgba(cMauve, env * 0.14));
                     crestGrad.addColorStop(1.0, "rgba(255,255,255,0.0)");
                     ctx.fillStyle = crestGrad;
@@ -1235,10 +1164,10 @@ PluginWindow {
                     anchors.rightMargin: plugin ? plugin.s(6) : 6
                     spacing: plugin ? plugin.s(4) : 4
 
-                    LensIcon {
-                        size: plugin ? plugin.s(18) : 18
-                        theme: root.themeObj
-                        pulsing: root.isWorking
+                    PluginIcon {
+                        text: "󰧶"
+                        font.pixelSize: plugin ? plugin.s(18) : 18
+                        color: themeObj ? themeObj.mauve : "#cba6f7"
                     }
 
                     PluginInput {
@@ -1636,17 +1565,9 @@ PluginWindow {
                 anchors.centerIn: parent
                 spacing: plugin ? plugin.s(8) : 8
 
-                LensIcon {
-                    visible: root.circleMode !== "ocr"
-                    size: plugin ? plugin.s(16) : 16
-                    theme: root.themeObj
-                    pulsing: true
-                }
-
                 PluginIcon {
-                    visible: root.circleMode === "ocr"
-                    text: "󰊄"
-                    font.pixelSize: plugin ? plugin.s(15) : 15
+                    text: root.circleMode === "ocr" ? "󰊄" : "󰧶"
+                    font.pixelSize: plugin ? plugin.s(16) : 16
                     color: themeObj ? themeObj.blue : "#89b4fa"
                 }
 

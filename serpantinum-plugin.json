@@ -9,7 +9,7 @@
   ],
   "license": "MIT",
   "api": 1,
-  "icon": "󰋯",
+  "icon": "󰧶",
   "i18n": "i18n",
   "main": "Main.qml",
   "permissions": [
@@ -33,7 +33,7 @@
       {
         "id": "lens",
         "name": "@name",
-        "icon": "󰋯",
+        "icon": "󰧶",
         "face": "BarLens.qml"
       }
     ],
@@ -58,7 +58,7 @@
       {
         "id": "circle-search",
         "name": "@menu.circleSearch",
-        "icon": "󰋯",
+        "icon": "󰧶",
         "action": {
           "ipc": "circleSearch",
           "args": ["visual"]

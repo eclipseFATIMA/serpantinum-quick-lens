@@ -1508,14 +1508,18 @@ def _parse_hotkey(combo):
 
 
 def _atomic_write_text(path, content):
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    real_path = os.path.realpath(path)
+    parent_dir = os.path.dirname(real_path)
+    os.makedirs(parent_dir, exist_ok=True)
     mode = None
-    if os.path.exists(path):
+    if os.path.exists(real_path):
         try:
-            mode = os.stat(path).st_mode & 0o777
+            mode = os.stat(real_path).st_mode & 0o777
         except OSError:
             mode = None
-    fd, tmp_path = tempfile.mkstemp(prefix=".ql-hk-", dir=os.path.dirname(os.path.abspath(path)))
+        # Keep a backup next to the resolved target before overwriting
+        shutil.copy2(real_path, real_path + ".bak")
+    fd, tmp_path = tempfile.mkstemp(prefix=".ql-hk-", dir=parent_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
@@ -1524,13 +1528,134 @@ def _atomic_write_text(path, content):
                 os.chmod(tmp_path, mode)
             except OSError:
                 pass
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, real_path)
     finally:
         if os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
+
+
+def _kdl_find_binds_block(lines):
+    """Return (open_line_idx, close_line_idx) of top-level `binds { ... }` in a KDL file, or (-1, -1)."""
+    in_block_comment = False
+    depth = 0
+    binds_open = -1
+    binds_depth = -1
+
+    for idx, line in enumerate(lines):
+        i = 0
+        n = len(line)
+        in_str = False
+        esc = False
+        code_chars = []
+        while i < n:
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < n else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch == '"':
+                in_str = True
+                code_chars.append(ch)
+                i += 1
+                continue
+            code_chars.append(ch)
+            i += 1
+
+        stripped = "".join(code_chars)
+        if binds_open < 0 and depth == 0 and re.match(r"^\s*binds\b.*\{", stripped):
+            binds_open = idx
+            binds_depth = depth
+
+        for ch in stripped:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+                if binds_open >= 0 and depth == binds_depth:
+                    return binds_open, idx
+    return -1, -1
+
+
+def _norm_combo_key(combo_str):
+    parts = [p.strip().lower() for p in str(combo_str or "").split("+") if p.strip()]
+    mapped = []
+    for p in parts:
+        if p in ("mod", "mod4", "super", "meta", "win"):
+            mapped.append("super")
+        elif p in ("ctrl", "control"):
+            mapped.append("ctrl")
+        elif p in ("alt", "mod1"):
+            mapped.append("alt")
+        else:
+            mapped.append(p)
+    if len(mapped) <= 1:
+        return "+".join(mapped)
+    return "+".join(sorted(mapped[:-1]) + [mapped[-1]])
+
+
+def _kdl_has_duplicate_key(lines, start_idx, end_idx, combo_str):
+    want = _norm_combo_key(combo_str)
+    for ln in lines[start_idx:end_idx + 1]:
+        s = re.sub(r"//.*$", "", ln).strip()
+        if not s or s.startswith("binds"):
+            continue
+        m = re.match(r'^"?([A-Za-z0-9_+-]+)"?\s*(?:\{|[a-zA-Z])', s)
+        if m and _norm_combo_key(m.group(1)) == want:
+            return True
+    return False
+
+
+def _toml_find_keybinds_section(lines):
+    """Return (header_idx, next_section_idx) for [keybinds] in a TOML file, or (-1, -1)."""
+    hdr = -1
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if re.match(r"^\[\s*keybinds\s*\]\s*(?:#.*)?$", s):
+            hdr = idx
+            continue
+        if hdr >= 0 and re.match(r"^\[[^\[\]]+\]\s*(?:#.*)?$", s):
+            return hdr, idx
+    if hdr >= 0:
+        return hdr, len(lines)
+    return -1, -1
+
+
+def _toml_has_duplicate_key(lines, start_idx, end_idx, combo_str):
+    want = _norm_combo_key(combo_str)
+    for ln in lines[start_idx + 1:end_idx]:
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r'^(?:"([^"]+)"|\'([^\']+)\'|([A-Za-z0-9_+-]+))\s*=', s)
+        if m:
+            found = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            if _norm_combo_key(found) == want:
+                return True
+    return False
 
 
 def _strip_marked_block(lines):
@@ -1699,29 +1824,62 @@ def cmd_set_hotkey(combo):
         elif fmt == "niri":
             mod_map = {"Super": "Super", "Ctrl": "Ctrl", "Alt": "Alt", "Shift": "Shift"}
             parts = [mod_map[m] for m in mods] + [_niri_key(key)]
+            combo_kdl = "+".join(parts)
             spawn_args = " ".join(f'"{a}"' for a in HOTKEY_CMD_ARGV)
             block = [
                 f"    // {HOTKEY_MARKER}",
-                f"    {'+'.join(parts)} {{ spawn {spawn_args}; }}",
+                f"    {combo_kdl} {{ spawn {spawn_args}; }}",
             ]
-            # Insert right before the closing brace of binds { ... }
-            insert_idx = -1
-            for idx in range(len(cleaned) - 1, -1, -1):
-                if cleaned[idx].strip() == "}":
-                    insert_idx = idx
-                    break
-            if insert_idx >= 0:
-                cleaned = cleaned[:insert_idx] + block + cleaned[insert_idx:]
+            b_open, b_close = _kdl_find_binds_block(cleaned)
+            if b_open >= 0 and b_close >= b_open:
+                if _kdl_has_duplicate_key(cleaned, b_open, b_close, combo_kdl):
+                    out_json({
+                        "ok": False,
+                        "code": "duplicate_key",
+                        "wm": wm,
+                        "error": f"Shortcut {combo_kdl} is already bound in Niri config.",
+                    })
+                    return 1
+                close_line = cleaned[b_close]
+                if close_line.strip() == "}":
+                    cleaned = cleaned[:b_close] + block + cleaned[b_close:]
+                else:
+                    # Single-line block like `binds { ... }`: split before its closing brace
+                    brace_pos = close_line.rfind("}")
+                    before = close_line[:brace_pos].rstrip()
+                    after = close_line[brace_pos:]
+                    cleaned = cleaned[:b_close] + ([before] if before else []) + block + [after] + cleaned[b_close + 1:]
             else:
+                if cleaned:
+                    cleaned.append("")
                 cleaned.extend(["binds {"] + block + ["}"])
         elif fmt == "umbriel":
             mod_map = {"Super": "Mod", "Ctrl": "Ctrl", "Alt": "Alt", "Shift": "Shift"}
             parts = [mod_map[m] for m in mods] + [_niri_key(key)]
-            if not any(ln.strip() == "[keybinds]" for ln in cleaned):
-                cleaned.append("[keybinds]")
-            cleaned.append("")
-            cleaned.append(f"# {HOTKEY_MARKER}")
-            cleaned.append(f'"{ "+".join(parts) }" = {{ action = "spawn {HOTKEY_CMD_STR}", repeat = false }}')
+            combo_toml = "+".join(parts)
+            block = [
+                f"# {HOTKEY_MARKER}",
+                f'"{combo_toml}" = {{ action = "spawn {HOTKEY_CMD_STR}", repeat = false }}',
+            ]
+            sec_start, sec_end = _toml_find_keybinds_section(cleaned)
+            if sec_start >= 0:
+                if _toml_has_duplicate_key(cleaned, sec_start, sec_end, combo_toml):
+                    out_json({
+                        "ok": False,
+                        "code": "duplicate_key",
+                        "wm": wm,
+                        "error": f"Shortcut {combo_toml} is already bound in Umbriel config.",
+                    })
+                    return 1
+                insert_at = sec_end
+                while insert_at > sec_start + 1 and cleaned[insert_at - 1].strip() == "":
+                    insert_at -= 1
+                suffix = [""] if (sec_end < len(cleaned) and (insert_at == sec_end or cleaned[insert_at].strip() != "")) else []
+                cleaned = cleaned[:insert_at] + block + suffix + cleaned[insert_at:]
+            else:
+                if cleaned:
+                    cleaned.append("")
+                cleaned.extend(["[keybinds]"] + block)
 
     new_text = "\n".join(cleaned) + ("\n" if cleaned else "")
     try:
