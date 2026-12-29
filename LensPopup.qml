@@ -258,17 +258,14 @@ Popup {
                     color: themeObj ? themeObj.subtext0 : "#a6adc8"
                 }
 
-                PluginText {
+                PluginButton {
                     visible: !!(mainObj && mainObj.history && mainObj.history.length > 0)
                     text: plugin.t("popup.clear", "Clear")
-                    textFormat: Text.PlainText
-                    font.pixelSize: plugin.s(11)
-                    color: clearHover.hovered && themeObj ? themeObj.text : (themeObj ? themeObj.subtext0 : "#a6adc8")
-
-                    HoverHandler { id: clearHover }
-                    TapHandler {
-                        onTapped: if (mainObj) mainObj.clearHistory()
-                    }
+                    implicitHeight: plugin.s(26)
+                    horizontalPadding: plugin.s(10)
+                    textFontSize: plugin.s(11)
+                    accentColor: themeObj ? themeObj.surface1 : "#45475a"
+                    onClicked: if (mainObj) mainObj.clearHistory()
                 }
             }
 
@@ -316,10 +313,16 @@ Popup {
                         width: ListView.view.width
                         height: plugin.s(54)
                         radius: root.radiusVal
-                        color: themeObj ? themeObj.surface0 : "#313244"
+                        color: rowMouse.containsMouse
+                            ? (themeObj ? themeObj.surface1 : "#45475a")
+                            : (themeObj ? themeObj.surface0 : "#313244")
+
+                        Behavior on color { ColorAnimation { duration: 110 } }
 
                         MouseArea {
+                            id: rowMouse
                             anchors.fill: parent
+                            hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 if (!mainObj) return;

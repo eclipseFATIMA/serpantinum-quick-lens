@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Fast parallel backend for Serpantinum Quick Lens.
+"""Backend for Serpantinum Quick Lens.
 
-Runs QR scan, OCR, SauceNAO (anime/art/characters), trace.moe (anime scenes),
-and Bing direct visual search (general objects/products/logos) IN PARALLEL
-(~1.5s total) so all results render right inside the integrated QML overlay!
+Handles screen capture (grim), Live Text word layout clustering (tesseract),
+local QR decoding (zbarimg), optional 60-minute expiring uploads (tmpfiles.org),
+and multi-WM floating window placement & drag handling for Hyprland, MangoWM,
+Niri, Sway, and Umbriel.
 """
 
 import argparse
-import base64
-import concurrent.futures
-import html as htmlmod
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -25,12 +23,16 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-import xml.etree.ElementTree as ET
 
-CHROME_UA = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+LENS_APP_ID_PREFIXES = (
+    "chrome-lens.google.com",
+    "chrome-www.google.com__search",
+    "chrome-www.bing.com__images",
+    "chrome-yandex.",
 )
+
+LENS_WIN_W = 460
+LENS_WIN_H = 700
 
 
 def out_json(obj):
@@ -46,53 +48,66 @@ def read_png_size(path):
     return struct.unpack(">II", header[16:24])
 
 
-def domain_of(url):
-    try:
-        host = urllib.parse.urlparse(url).netloc.lower()
-        return host[4:] if host.startswith("www.") else host
-    except Exception:
-        return ""
+def get_tessdata_dir(cache_dir=""):
+    """Build a merged tessdata dir inside plugin.cacheDir when user ~/.local/share/tessdata exists.
 
-
-def get_tessdata_dir():
-    """Return user tessdata dir if custom *.traineddata exist there, linking system files."""
+    Never writes symlinks into ~/.local/share/tessdata so removing the plugin leaves no leftovers.
+    """
     user_dir = os.path.expanduser("~/.local/share/tessdata")
     if not os.path.isdir(user_dir):
         return ""
     try:
-        has_data = any(f.endswith(".traineddata") for f in os.listdir(user_dir))
+        user_files = [f for f in os.listdir(user_dir) if f.endswith(".traineddata")]
     except OSError:
         return ""
-    if not has_data:
+    if not user_files:
         return ""
+
+    if not cache_dir:
+        return ""
+    merged = os.path.join(cache_dir, "tessdata")
+    try:
+        os.makedirs(merged, exist_ok=True)
+    except OSError:
+        return ""
+
     sys_dir = "/usr/share/tessdata"
     if os.path.isdir(sys_dir):
         try:
             for name in os.listdir(sys_dir):
-                dst = os.path.join(user_dir, name)
-                if not os.path.exists(dst):
-                    if name.endswith(".traineddata") or name in ("configs", "tessconfigs"):
+                if name.endswith(".traineddata") or name in ("configs", "tessconfigs"):
+                    dst = os.path.join(merged, name)
+                    if not os.path.lexists(dst):
                         try:
                             os.symlink(os.path.join(sys_dir, name), dst)
                         except OSError:
                             pass
         except OSError:
             pass
-    return user_dir
+
+    for name in user_files:
+        dst = os.path.join(merged, name)
+        src = os.path.join(user_dir, name)
+        if not os.path.lexists(dst):
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                pass
+    return merged
 
 
-def tess_extra_args():
-    d = get_tessdata_dir()
+def tess_extra_args(cache_dir=""):
+    d = get_tessdata_dir(cache_dir)
     return ["--tessdata-dir", d] if d else []
 
 
-def list_tesseract_langs():
+def list_tesseract_langs(cache_dir=""):
     tess = shutil.which("tesseract")
     if not tess:
         return []
     try:
         res = subprocess.run(
-            [tess, "--list-langs"] + tess_extra_args(),
+            [tess, "--list-langs"] + tess_extra_args(cache_dir),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -109,8 +124,8 @@ def list_tesseract_langs():
         return []
 
 
-def resolve_tess_lang(lang):
-    installed = list_tesseract_langs()
+def resolve_tess_lang(lang, cache_dir=""):
+    installed = list_tesseract_langs(cache_dir)
     req_parts = [p.strip() for p in str(lang or "eng").split("+") if p.strip()]
     if installed:
         valid = [p for p in req_parts if p in installed]
@@ -118,8 +133,8 @@ def resolve_tess_lang(lang):
     return "+".join(req_parts) if req_parts else "eng"
 
 
-def cmd_langs():
-    langs = list_tesseract_langs()
+def cmd_langs(cache_dir=""):
+    langs = list_tesseract_langs(cache_dir)
     combos = list(langs)
     if "eng" in langs and "rus" in langs and "eng+rus" not in combos:
         combos.insert(0, "eng+rus")
@@ -178,8 +193,6 @@ def _cluster_words_layout(raw_words, img_w, img_h):
     if not raw_words:
         return []
 
-    # 1. Group words into horizontal bands by vertical overlap.
-    # Allow lowercase-only Russian words (x-height ~10px) to join tall words/code/parens (~24px) on the same line!
     by_y = sorted(raw_words, key=lambda w: (w["top"] + w["h"] * 0.5, w["left"]))
     bands = []
     for w in by_y:
@@ -214,9 +227,6 @@ def _cluster_words_layout(raw_words, img_w, img_h):
             best_band["avg_h"] = (best_band["avg_h"] * (n - 1) + w["h"]) / n
             best_band["cy"] = (best_band["cy"] * (n - 1) + wcy) / n
 
-    # 2. Split each horizontal band into separate visual lines across column/pane gaps.
-    # Use the band's median font height so inline icons (~24-32px) stay inside the line,
-    # while true pane/sidebar gutters (~48px+) split cleanly into separate columns!
     lines = []
     for b in bands:
         ws = sorted(b["words"], key=lambda w: w["left"])
@@ -250,7 +260,6 @@ def _cluster_words_layout(raw_words, img_w, img_h):
             "h": max(avg_h, bottom - top),
         })
 
-    # 3. Merge adjacent lines into visual paragraphs / columns (STRICT positive horizontal overlap!)
     line_objs.sort(key=lambda ln: (ln["top"], ln["left"]))
     paras = []
     for ln in line_objs:
@@ -266,12 +275,10 @@ def _cluster_words_layout(raw_words, img_w, img_h):
                 continue
             if vgap < -0.30 * ref_h or vgap > max(2.2 * ref_h, 22.0):
                 continue
-            # Require genuine positive horizontal overlap so adjacent sidebars/panes NEVER merge!
             p_w = max(1.0, float(p["right"] - p["left"]))
             h_ov = min(ln["right"], p["right"]) - max(ln["left"], p["left"])
             if h_ov <= 0 or (h_ov / min(ln_w, p_w)) < 0.25:
                 continue
-            # Reject if line starts way to the left/right outside a different pane boundary
             if ln["left"] < p["left"] - max(6.0 * ref_h, 80.0) and (ln["right"] - ln["left"]) < p_w * 0.6:
                 continue
             if vgap < best_gap:
@@ -291,7 +298,6 @@ def _cluster_words_layout(raw_words, img_w, img_h):
             best_p["right"] = max(best_p["right"], ln["right"])
             best_p["bottom"] = max(best_p["bottom"], ln["bottom"])
 
-    # 4. Emit words in clean reading order with paragraph & line indices
     paras.sort(key=lambda p: (p["top"], p["left"]))
     out = []
     word_id = 0
@@ -317,7 +323,7 @@ def _cluster_words_layout(raw_words, img_w, img_h):
     return out
 
 
-def cmd_words(src_png, lang):
+def cmd_words(src_png, lang, cache_dir=""):
     tess = shutil.which("tesseract")
     if not tess or not os.path.exists(src_png):
         out_json({"ok": True, "words": []})
@@ -331,10 +337,10 @@ def cmd_words(src_png, lang):
         out_json({"ok": True, "words": []})
         return 0
 
-    use_lang = resolve_tess_lang(lang)
+    use_lang = resolve_tess_lang(lang, cache_dir)
     try:
         res = subprocess.run(
-            [tess, src_png, "stdout"] + tess_extra_args() + ["-l", use_lang, "--psm", "3", "tsv"],
+            [tess, src_png, "stdout"] + tess_extra_args(cache_dir) + ["-l", use_lang, "--psm", "3", "tsv"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -366,7 +372,6 @@ def cmd_words(src_png, lang):
             continue
         if len(txt) == 1 and w > h * 3.2:
             continue
-        # Keep real words & inline operators/punctuation (( ) * = ≥ → — %), drop low-conf icon specks
         has_alnum = any(c.isalnum() for c in txt)
         if not has_alnum and (conf < 45 or len(txt) > 3):
             continue
@@ -424,14 +429,14 @@ def crop_image(src_png, rx, ry, rw, rh, dst_path, upscale_for_ocr=False, max_dim
     return False, "magick or ffmpeg is required to crop images."
 
 
-def run_ocr(img_path, lang):
+def run_ocr(img_path, lang, cache_dir=""):
     tess = shutil.which("tesseract")
     if not tess:
         return ""
-    use_lang = resolve_tess_lang(lang)
+    use_lang = resolve_tess_lang(lang, cache_dir)
     try:
         res = subprocess.run(
-            [tess, img_path, "stdout"] + tess_extra_args() + ["-l", use_lang, "--psm", "6"],
+            [tess, img_path, "stdout"] + tess_extra_args(cache_dir) + ["-l", use_lang, "--psm", "6"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -441,7 +446,6 @@ def run_ocr(img_path, lang):
             return ""
         lines = [ln.rstrip() for ln in (res.stdout or "").splitlines()]
         text = "\n".join(lines).strip()
-        # Reject symbol-only OCR noise produced on pure illustrations/photos
         non_ws = [c for c in text if not c.isspace()]
         alnum = [c for c in non_ws if c.isalnum()]
         if len(alnum) < 2 or (non_ws and (len(alnum) / len(non_ws)) < 0.45):
@@ -468,9 +472,14 @@ def run_qr(img_path):
         return ""
 
 
-def search_saucenao(img_bytes):
-    """Direct binary POST to SauceNAO (~0.7s) — unbeatable for anime characters, art & wallpapers!"""
-    b = "----SN" + uuid.uuid4().hex
+def upload_tmpfiles_60m(img_path):
+    """Upload cropped image to tmpfiles.org (automatically deleted after 60 minutes).
+
+    Only called when the user explicitly enabled visualUpload AND after local QR scan found nothing.
+    """
+    with open(img_path, "rb") as f:
+        img_bytes = f.read()
+    b = "----QLTMP" + uuid.uuid4().hex
     body = (
         f"--{b}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="q.jpg"\r\n'
@@ -478,308 +487,30 @@ def search_saucenao(img_bytes):
     ).encode("utf-8") + img_bytes + f"\r\n--{b}--\r\n".encode("utf-8")
 
     req = urllib.request.Request(
-        "https://saucenao.com/search.php",
+        "https://tmpfiles.org/api/v1/upload",
         data=body,
         headers={
             "Content-Type": f"multipart/form-data; boundary={b}",
-            "User-Agent": CHROME_UA,
-            "Referer": "https://saucenao.com/",
+            "User-Agent": "SerpantinumQuickLens/1.0",
         },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=4.5) as resp:
-            txt = resp.read().decode("utf-8", errors="ignore")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            info = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        page_url = str((info.get("data") or {}).get("url") or "").strip()
+        if not page_url.startswith(("http://", "https://")):
+            return ""
+        # Resolve signed direct download URL from the tmpfiles.org page
+        req2 = urllib.request.Request(page_url, headers={"User-Agent": "SerpantinumQuickLens/1.0"})
+        with urllib.request.urlopen(req2, timeout=8) as resp2:
+            html = resp2.read().decode("utf-8", errors="ignore")
+        m = re.search(r"https?://tmpfiles\.org/dl/[^\"'<>\s]+", html)
+        if m:
+            return m.group(0)
+        return page_url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
     except Exception:
-        return "", []
-
-    matches = []
-    best_label = ""
-    for blk in re.findall(r'<table class="resulttable">(.*?)</table>', txt, re.S):
-        sim_m = re.search(r'class="resultsimilarityinfo">([^<]+)<', blk)
-        try:
-            sim = float(sim_m.group(1).replace("%", "").strip()) if sim_m else 0.0
-        except ValueError:
-            sim = 0.0
-        if sim < 62.0:
-            continue
-
-        th_m = re.search(r'class="resultimage".*?(?:data-src|src)="(https?://[^"]+)"', blk, re.S)
-        thumb = htmlmod.unescape(th_m.group(1)) if th_m else ""
-        if "static/banner" in thumb or "blocked" in thumb:
-            thumb = ""
-
-        # Extract character/material/title from entire block
-        title_m = re.search(r'class="resulttitle">(.*?)</div>', blk, re.S)
-        title = htmlmod.unescape(re.sub(r"<[^>]+>", " ", title_m.group(1))).strip() if title_m else ""
-        title = re.sub(r"\s+", " ", title)
-
-        # Extract Character(s) and Material (series) specifically!
-        char_m = re.search(r'Characters?:\s*</strong>\s*([^<]+)', blk, re.I)
-        mat_m = re.search(r'Material:\s*</strong>\s*([^<]+)', blk, re.I)
-        creator_m = re.search(r'(?:Creator|Author|Artist)\(?s?\)?:\s*</strong>\s*([^<]+)', blk, re.I)
-
-        char_s = htmlmod.unescape(char_m.group(1)).strip() if char_m else ""
-        mat_s = htmlmod.unescape(mat_m.group(1)).strip() if mat_m else ""
-        creator_s = htmlmod.unescape(creator_m.group(1)).strip() if creator_m else ""
-
-        display_title = ""
-        if char_s and mat_s:
-            display_title = f"{char_s} ({mat_s})"
-        elif char_s:
-            display_title = char_s
-        elif title:
-            display_title = title
-        elif mat_s:
-            display_title = mat_s
-        else:
-            continue
-
-        # Find real external link (Pixiv, Danbooru, Gelbooru, AniList, MangaDex, etc.)
-        ext_urls = [
-            htmlmod.unescape(u)
-            for u in re.findall(r'href="(https?://[^"]+)"', blk)
-            if "saucenao.com" not in u and "google.com/search" not in u
-        ]
-        dest_url = ext_urls[0] if ext_urls else ("https://www.google.com/search?q=" + urllib.parse.quote(display_title))
-        sub = f"{int(round(sim))}%"
-        if creator_s:
-            sub += f" · {creator_s}"
-        elif ext_urls:
-            sub += f" · {domain_of(dest_url)}"
-
-        if not best_label and sim >= 62.0:
-            best_label = display_title
-
-        matches.append({
-            "title": display_title[:90],
-            "url": dest_url,
-            "thumb": thumb,
-            "domain": sub[:45],
-            "score": sim,
-        })
-        if len(matches) >= 6:
-            break
-
-    return best_label, matches
-
-
-def search_tracemoe(img_bytes):
-    """Direct binary POST to trace.moe (~0.5s) for exact anime frames."""
-    req = urllib.request.Request(
-        "https://api.trace.moe/search?anilistInfo",
-        data=img_bytes,
-        headers={"Content-Type": "image/jpeg", "User-Agent": "SerpantinumQuickLens/1.0"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=3.5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-    except Exception:
-        return "", []
-
-    matches = []
-    best = ""
-    for item in (data.get("result") or [])[:3]:
-        sim = float(item.get("similarity") or 0.0) * 100.0
-        if sim < 91.0:
-            continue
-        al = item.get("anilist") or {}
-        titles = al.get("title") or {}
-        name = str(titles.get("english") or titles.get("romaji") or titles.get("native") or "").strip()
-        if not name:
-            continue
-        ep = item.get("episode")
-        al_id = al.get("id")
-        dest = f"https://anilist.co/anime/{al_id}" if al_id else ("https://www.google.com/search?q=" + urllib.parse.quote(name))
-        sub = f"{int(round(sim))}%" + (f" · Ep {ep}" if ep else " · AniList")
-        if not best:
-            best = name
-        matches.append({
-            "title": name[:90],
-            "url": dest,
-            "thumb": str(item.get("image") or ""),
-            "domain": sub,
-            "score": sim,
-        })
-    return best, matches
-
-
-def search_bing_visual_direct(img_bytes):
-    """Direct binary POST to Bing Visual Search (~1.3s, NO third-party upload!)."""
-    b = "----BVS" + uuid.uuid4().hex
-    b64 = base64.b64encode(img_bytes).decode("ascii")
-    body = (
-        f"--{b}\r\nContent-Disposition: form-data; name=\"imgurl\"\r\n\r\n\r\n"
-        f"--{b}\r\nContent-Disposition: form-data; name=\"cbir\"\r\n\r\nsbi\r\n"
-        f"--{b}\r\nContent-Disposition: form-data; name=\"imageBin\"\r\n\r\n{b64}\r\n"
-        f"--{b}--\r\n"
-    ).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://www.bing.com/images/search?view=detailv2&iss=sbiupload&FORM=SBIVSP&sbisrc=ImgDropper",
-        data=body,
-        headers={
-            "Content-Type": f"multipart/form-data; boundary={b}",
-            "User-Agent": CHROME_UA,
-            "Referer": "https://www.bing.com/visualsearch",
-            "Origin": "https://www.bing.com",
-            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=4.5) as resp:
-            final_url = resp.url
-        qs = urllib.parse.parse_qs(urllib.parse.urlparse(final_url).query)
-        guess = qs.get("q", [""])[0].strip()
-        if guess and not guess.lower().startswith("imgurl:"):
-            return guess
-    except Exception:
-        pass
-    return ""
-
-
-def fetch_bing_image_cards(query, limit=6):
-    q = str(query or "").strip()
-    if not q:
-        return []
-    url = "https://www.bing.com/images/async?adlt=strict&q=" + urllib.parse.quote(q) + f"&first=1&count={limit + 4}"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": CHROME_UA, "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"})
-        with urllib.request.urlopen(req, timeout=3.5) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
-    except Exception:
-        return []
-
-    cards = []
-    seen = set()
-    for raw_m in re.findall(r'm="([^"]+)"', body):
-        try:
-            d = json.loads(htmlmod.unescape(raw_m))
-        except Exception:
-            continue
-        purl = str(d.get("purl") or d.get("murl") or "").strip()
-        turl = str(d.get("turl") or "").strip()
-        title = htmlmod.unescape(str(d.get("t") or "")).strip()
-        if not purl or not turl or purl in seen or not purl.startswith(("http://", "https://")):
-            continue
-        seen.add(purl)
-        cards.append({
-            "title": (title or domain_of(purl))[:85],
-            "url": purl,
-            "thumb": turl,
-            "domain": domain_of(purl),
-        })
-        if len(cards) >= limit:
-            break
-    return cards
-
-
-def _query_tokens(query):
-    raw = re.findall(r"[\w]{3,}", str(query or "").lower())
-    stop = {"the", "and", "for", "with", "from", "that", "this", "what", "how", "are", "you", "как", "что", "для", "или", "это"}
-    toks = [t for t in raw if t not in stop]
-    return toks if toks else raw
-
-
-def _is_relevant(tokens, title, snippet, url):
-    if not tokens:
-        return True
-    hay = f"{title} {snippet} {url}".lower()
-    return any(t in hay for t in tokens)
-
-
-def fetch_wikipedia_results(query, limit=3):
-    q = str(query or "").strip()
-    if not q:
-        return []
-    has_cyr = bool(re.search(r"[\u0400-\u04FF]", q))
-    host = "ru.wikipedia.org" if has_cyr else "en.wikipedia.org"
-    url = f"https://{host}/w/api.php?action=query&list=search&format=json&utf8=1&srlimit={limit}&srsearch=" + urllib.parse.quote(q)
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "SerpantinumQuickLens/1.0"})
-        with urllib.request.urlopen(req, timeout=3.5) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-    except Exception:
-        return []
-
-    out = []
-    for item in (data.get("query", {}).get("search") or [])[:limit]:
-        title = str(item.get("title") or "").strip()
-        if not title:
-            continue
-        snippet = htmlmod.unescape(re.sub(r"<[^>]+>", "", str(item.get("snippet") or ""))).strip()
-        out.append({
-            "title": title + " — Wikipedia",
-            "url": f"https://{host}/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
-            "domain": host,
-            "snippet": snippet[:200],
-        })
-    return out
-
-
-def fetch_web_results(query, limit=5):
-    q = str(query or "").strip()
-    if not q:
-        return []
-    tokens = _query_tokens(q)
-    results = []
-    seen = set()
-
-    def _bing_rss():
-        url = "https://www.bing.com/search?format=rss&adlt=strict&q=" + urllib.parse.quote(q)
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": CHROME_UA})
-            with urllib.request.urlopen(req, timeout=3.5) as resp:
-                root = ET.fromstring(resp.read())
-            out = []
-            for item in root.findall(".//item"):
-                title = htmlmod.unescape((item.findtext("title") or "").strip())
-                link = (item.findtext("link") or "").strip()
-                desc = re.sub(r"\s+", " ", htmlmod.unescape((item.findtext("description") or "").strip()))
-                if title and link.startswith(("http://", "https://")) and _is_relevant(tokens, title, desc, link):
-                    out.append({"title": title, "url": link, "domain": domain_of(link), "snippet": desc[:200]})
-            return out
-        except Exception:
-            return []
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f_bing = pool.submit(_bing_rss)
-        f_wiki = pool.submit(fetch_wikipedia_results, q, 3)
-        for item in f_bing.result() + f_wiki.result():
-            if item["url"] not in seen:
-                seen.add(item["url"])
-                results.append(item)
-                if len(results) >= limit:
-                    break
-    return results
-
-
-def upload_catbox_for_handoff(img_path):
-    """Upload crop ONLY when user clicks 'Google Lens' / 'Yandex' external handoff button."""
-    with open(img_path, "rb") as f:
-        img_bytes = f.read()
-    b = "----QLCB" + uuid.uuid4().hex
-    body = (
-        f"--{b}\r\nContent-Disposition: form-data; name=\"reqtype\"\r\n\r\nfileupload\r\n"
-        f"--{b}\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"q.jpg\"\r\n"
-        f"Content-Type: image/jpeg\r\n\r\n"
-    ).encode("utf-8") + img_bytes + f"\r\n--{b}--\r\n".encode("utf-8")
-    req = urllib.request.Request(
-        "https://catbox.moe/user/api.php",
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={b}", "User-Agent": "curl/8.10"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            u = resp.read().decode("utf-8", errors="ignore").strip()
-            if u.startswith(("http://", "https://")):
-                return u
-    except Exception:
-        pass
-    return ""
+        return ""
 
 
 def copy_image_to_clipboard(img_path):
@@ -789,8 +520,9 @@ def copy_image_to_clipboard(img_path):
     try:
         with open(img_path, "rb") as f:
             data = f.read()
+        mime = "image/png" if img_path.lower().endswith(".png") else "image/jpeg"
         proc = subprocess.Popen(
-            [wl_copy, "--type", "image/png"],
+            [wl_copy, "--type", mime],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -804,135 +536,9 @@ def copy_image_to_clipboard(img_path):
         return False
 
 
-def cmd_analyze(args):
-    """Ultra-fast (~1.5s) parallel visual + QR + OCR analysis for integrated overlay sheet!"""
-    if not args.source or not os.path.exists(args.source):
-        out_json({"ok": False, "code": "no_source", "error": "Frozen capture image not found."})
-        return 1
-
-    crop_out = args.crop_out
-    ok, err = crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_out, max_dim=900, quality=84)
-    if not ok:
-        out_json({"ok": False, "code": "crop_failed", "error": err})
-        return 1
-
-    with open(crop_out, "rb") as f:
-        img_bytes = f.read()
-
-    with tempfile.TemporaryDirectory(prefix="serp-lens-") as tmp_dir:
-        ocr_png = os.path.join(tmp_dir, "ocr.png")
-        crop_image(args.source, args.rx, args.ry, args.rw, args.rh, ocr_png, upscale_for_ocr=True)
-        ocr_src = ocr_png if os.path.exists(ocr_png) else crop_out
-
-        # Run ALL engines in parallel! Total wall time = slowest single call (~1.4s)!
-        qr_text = ""
-        ocr_text = ""
-        sn_best, sn_matches = "", []
-        tm_best, tm_matches = "", []
-        bing_guess = ""
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
-            f_qr = pool.submit(run_qr, crop_out)
-            f_ocr = pool.submit(run_ocr, ocr_src, args.lang)
-            f_sn = pool.submit(search_saucenao, img_bytes) if args.allow_network else None
-            f_tm = pool.submit(search_tracemoe, img_bytes) if args.allow_network else None
-            f_bg = pool.submit(search_bing_visual_direct, img_bytes) if args.allow_network else None
-
-            qr_text = f_qr.result()
-            ocr_text = f_ocr.result()
-            if f_sn:
-                sn_best, sn_matches = f_sn.result()
-            if f_tm:
-                tm_best, tm_matches = f_tm.result()
-            if f_bg:
-                bing_guess = f_bg.result()
-
-        # Combine ONLY genuine high-confidence visual matches (never fake text-search images!)
-        best_guess = sn_best or tm_best
-        visual_matches = []
-        seen_urls = set()
-        for m in (sn_matches + tm_matches):
-            key = m["title"].lower() + "|" + m["url"]
-            if key not in seen_urls:
-                seen_urls.add(key)
-                visual_matches.append(m)
-
-        # Fetch web results ONLY if we have a real high-confidence match or recognized OCR text
-        web_results = []
-        search_q = best_guess or (ocr_text.splitlines()[0][:80] if ocr_text else "")
-        if args.allow_network and search_q:
-            web_results = fetch_web_results(search_q, 5)
-
-        out_json({
-            "ok": True,
-            "cropPath": crop_out,
-            "qrText": qr_text,
-            "ocrText": ocr_text,
-            "bestGuess": best_guess,
-            "visualMatches": visual_matches[:6],
-            "webResults": web_results[:5],
-        })
-        return 0
-
-
-def cmd_search_text(query):
-    q = str(query or "").strip()
-    if not q:
-        out_json({"ok": False, "error": "Empty query."})
-        return 1
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        f_web = pool.submit(fetch_web_results, q, 6)
-        f_imgs = pool.submit(fetch_bing_image_cards, q, 6)
-        web = f_web.result()
-        imgs = f_imgs.result()
-    out_json({
-        "ok": True,
-        "kind": "search_text",
-        "query": q,
-        "webResults": web,
-        "visualMatches": imgs,
-    })
-    return 0
-
-
-def cmd_handoff(crop_path, engine):
-    """Upload crop on-demand ONLY when user clicks Google Lens / Yandex / Bing button."""
-    if not os.path.exists(crop_path):
-        out_json({"ok": False, "error": "Crop not found."})
-        return 1
-    img_url = upload_catbox_for_handoff(crop_path)
-    if img_url:
-        enc = urllib.parse.quote(img_url, safe="")
-        if engine == "yandex":
-            url = f"https://yandex.com/images/search?rpt=imageview&url={enc}"
-        elif engine == "bing":
-            url = f"https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:{enc}"
-        else:
-            url = f"https://lens.google.com/uploadbyurl?url={enc}"
-        out_json({"ok": True, "url": url, "method": "upload"})
-        return 0
-    copy_image_to_clipboard(crop_path)
-    home = {
-        "yandex": "https://yandex.com/images/",
-        "bing": "https://www.bing.com/visualsearch",
-    }.get(engine, "https://lens.google.com/")
-    out_json({"ok": True, "url": home, "method": "clipboard"})
-    return 0
-
-
-LENS_APP_ID_PREFIXES = (
-    "chrome-lens.google.com",
-    "chrome-www.google.com__search",
-    "chrome-www.bing.com__images",
-    "chrome-yandex.",
-)
-
-LENS_WIN_W = 460
-LENS_WIN_H = 700
-
+# --- Multi-WM adapters for all 5 Serpantinum compositors ---
 
 def detect_compositor():
-    """Detect active Wayland compositor matching Serpantinum's Compositor.qml order."""
     desktop = (
         os.environ.get("XDG_CURRENT_DESKTOP", "")
         + " "
@@ -979,7 +585,6 @@ def _run_ok(cmd, timeout=2.0):
 
 
 def _hypr_dispatch(lua_cmd, classic_cmd):
-    """Execute Hyprland dispatcher supporting both classic IPC and Serpantinum Lua hl.dsp.*."""
     if classic_cmd:
         ok, out = _run_ok(["hyprctl", "dispatch"] + classic_cmd)
         if ok and out.lower() == "ok":
@@ -1013,7 +618,6 @@ def _walk_sway_tree(node, out_list):
 
 
 def wm_list_lens_windows(wm):
-    """Return normalized list of open Quick Lens windows across all 5 Serpantinum WMs."""
     out = []
     if wm == "mango":
         data = _run_json(["mmsg", "get", "all-clients"])
@@ -1084,7 +688,6 @@ def wm_list_lens_windows(wm):
 
 
 def wm_get_monitor_rect(wm, screen_name=""):
-    """Return logical (x, y, width, height) of target or focused monitor across all 5 WMs."""
     if wm == "mango":
         data = _run_json(["mmsg", "get", "all-monitors"])
         mons = (data or {}).get("monitors") or []
@@ -1093,7 +696,6 @@ def wm_get_monitor_rect(wm, screen_name=""):
             mon = next((m for m in mons if m.get("active")), mons[0] if mons else None)
         if mon:
             return int(mon.get("x", 0)), int(mon.get("y", 0)), int(mon.get("width", 1920)), int(mon.get("height", 1080))
-
     elif wm == "hyprland":
         mons = _run_json(["hyprctl", "monitors", "-j"])
         if isinstance(mons, list) and mons:
@@ -1105,7 +707,6 @@ def wm_get_monitor_rect(wm, screen_name=""):
             if int(mon.get("transform", 0)) in (1, 3, 5, 7):
                 pw, ph = ph, pw
             return int(mon.get("x", 0)), int(mon.get("y", 0)), int(round(pw / scale)), int(round(ph / scale))
-
     elif wm == "niri":
         if screen_name:
             outs = _run_json(["niri", "msg", "-j", "outputs"])
@@ -1117,7 +718,6 @@ def wm_get_monitor_rect(wm, screen_name=""):
         lg = (foc or {}).get("logical") or {}
         if lg:
             return int(lg.get("x", 0)), int(lg.get("y", 0)), int(lg.get("width", 1920)), int(lg.get("height", 1080))
-
     elif wm == "sway":
         outs = _run_json(["swaymsg", "-t", "get_outputs", "-r"])
         if isinstance(outs, list) and outs:
@@ -1127,7 +727,6 @@ def wm_get_monitor_rect(wm, screen_name=""):
                 mon = next((o for o in active if o.get("focused")), active[0] if active else outs[0])
             r = mon.get("rect") or {}
             return int(r.get("x", 0)), int(r.get("y", 0)), int(r.get("width", 1920)), int(r.get("height", 1080))
-
     elif wm == "umbriel":
         outs = _run_json(["umbriel", "outputs", "--json"])
         if isinstance(outs, list) and outs:
@@ -1138,12 +737,10 @@ def wm_get_monitor_rect(wm, screen_name=""):
             mw = int(mon.get("logical_width") or round(float(mon.get("width", 1920)) / scale))
             mh = int(mon.get("logical_height") or round(float(mon.get("height", 1080)) / scale))
             return int(mon.get("x", 0)), int(mon.get("y", 0)), mw, mh
-
     return None
 
 
 def wm_place_lens_window(wm, win, tx, ty, tw=LENS_WIN_W, th=LENS_WIN_H):
-    """Automatically float, size (460x700), and place the Lens window on the opposite side."""
     wid = str(win["id"])
     if wm == "mango":
         mmsg = shutil.which("mmsg")
@@ -1154,7 +751,6 @@ def wm_place_lens_window(wm, win, tx, ty, tw=LENS_WIN_W, th=LENS_WIN_H):
         if abs(int(win.get("w", tw)) - tw) > 20 or abs(int(win.get("h", th)) - th) > 20:
             _run_ok([mmsg, "dispatch", f"resizewin,{tw},{th}", f"client,{wid}"])
         _run_ok([mmsg, "dispatch", f"movewin,{tx},{ty}", f"client,{wid}"])
-
     elif wm == "hyprland":
         addr = wid if wid.startswith("address:") else f"address:{wid}"
         if not win.get("floating"):
@@ -1174,7 +770,6 @@ def wm_place_lens_window(wm, win, tx, ty, tw=LENS_WIN_W, th=LENS_WIN_H):
             ["movewindowpixel", f"exact {tx} {ty},{addr}"],
         )
         _hypr_dispatch(f'hl.dsp.focus({{ window = "{addr}" }})', ["focuswindow", addr])
-
     elif wm == "niri":
         niri = shutil.which("niri")
         if not niri:
@@ -1185,7 +780,6 @@ def wm_place_lens_window(wm, win, tx, ty, tw=LENS_WIN_W, th=LENS_WIN_H):
         _run_ok([niri, "msg", "action", "set-window-height", "--id", wid, str(th)])
         _run_ok([niri, "msg", "action", "move-floating-window", "--id", wid, "-x", str(tx), "-y", str(ty)])
         _run_ok([niri, "msg", "action", "focus-window", "--id", wid])
-
     elif wm == "sway":
         swaymsg = shutil.which("swaymsg")
         if not swaymsg:
@@ -1196,7 +790,6 @@ def wm_place_lens_window(wm, win, tx, ty, tw=LENS_WIN_W, th=LENS_WIN_H):
             f"move position {tx} px {ty} px, focus"
         )
         _run_ok([swaymsg, cmd_str])
-
     elif wm == "umbriel":
         umbriel = shutil.which("umbriel")
         if not umbriel:
@@ -1234,7 +827,6 @@ def wm_start_native_drag(wm, cid):
 
 
 def wm_step_delta_drag(wm, state, dx, dy):
-    """Move floating Lens window smoothly by (dx, dy) on Hyprland, Sway, and Niri."""
     wid = state.get("cid")
     if not wid:
         wins = wm_list_lens_windows(wm)
@@ -1301,7 +893,6 @@ def _stage_runtime_extension(profile_dir):
 
 
 def _start_lens_helper(ext_dir, profile_dir, wm, sel_cx, screen_name, existing_ids):
-    """Spawn detached multi-WM helper that floats/positions Lens on the opposite side and serves drag."""
     if not ext_dir or wm == "unknown":
         return
     pid_file = os.path.join(profile_dir, "helper.pid") if profile_dir else ""
@@ -1337,7 +928,6 @@ def _start_lens_helper(ext_dir, profile_dir, wm, sel_cx, screen_name, existing_i
 
 
 def cmd_lens_helper(args):
-    """Lightweight ephemeral multi-WM helper: floats/places Lens on opposite side & handles drag bar."""
     wm = str(args.wm or detect_compositor())
     if args.pid_file:
         try:
@@ -1424,7 +1014,6 @@ def cmd_lens_helper(args):
         return tx, ty, tw, th
 
     def _position_and_watch():
-        # Phase 1: Wait for the newly mapped Lens window across any of the 5 WMs
         new_win = None
         for _ in range(180):
             wins = wm_list_lens_windows(wm)
@@ -1444,7 +1033,6 @@ def cmd_lens_helper(args):
                 wm_place_lens_window(wm, new_win, tx, ty, tw, th)
                 state["x"] = tx
                 state["y"] = ty
-                # Re-verify once after 260ms in case Chromium snapped during initial map
                 time.sleep(0.26)
                 for w2 in wm_list_lens_windows(wm):
                     if w2["id"] == new_win["id"]:
@@ -1452,7 +1040,6 @@ def cmd_lens_helper(args):
                             wm_place_lens_window(wm, w2, tx, ty, tw, th)
                         break
 
-        # Phase 2: Stay alive ONLY while at least one Lens window is open (hard cap 15 min)
         deadline = time.monotonic() + 900.0
         while time.monotonic() < deadline:
             time.sleep(2.0)
@@ -1476,7 +1063,6 @@ def cmd_lens_helper(args):
 
 
 def open_floating_app_window(url, profile_dir="", sel_cx=-1.0, screen_name=""):
-    """Launch URL in a compact movable Chromium --app window optimized for all Serpantinum WMs."""
     if not (url.startswith("http://") or url.startswith("https://")):
         return False
     if profile_dir:
@@ -1530,8 +1116,22 @@ def open_floating_app_window(url, profile_dir="", sel_cx=-1.0, screen_name=""):
     return False
 
 
+def _visual_search_url(engine, hl, img_url=""):
+    if img_url:
+        enc = urllib.parse.quote(img_url, safe="")
+        if engine == "yandex":
+            return f"https://yandex.com/images/search?rpt=imageview&url={enc}"
+        if engine == "bing":
+            return f"https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:{enc}"
+        return f"https://lens.google.com/uploadbyurl?url={enc}&hl={hl}"
+    return {
+        "yandex": "https://yandex.com/images/",
+        "bing": "https://www.bing.com/visualsearch",
+    }.get(engine, f"https://lens.google.com/?hl={hl}")
+
+
 def cmd_lens_popup(args):
-    """Fast crop + parallel QR check + catbox upload -> floating Google Lens mini-window!"""
+    """Crop selection -> ALWAYS decode QR locally first -> optional 60m tmpfiles.org upload or local clipboard."""
     if not args.source or not os.path.exists(args.source):
         out_json({"ok": False, "code": "no_source", "error": "Frozen capture image not found."})
         return 1
@@ -1539,47 +1139,32 @@ def cmd_lens_popup(args):
     with tempfile.TemporaryDirectory(prefix="serp-lens-") as tmp_dir:
         crop_jpg = os.path.join(tmp_dir, "q.jpg")
         crop_png = os.path.join(tmp_dir, "q.png")
-        # Compact 800px JPEG (~15-30KB) for fast upload while preserving sharp visual detail
         ok, err = crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_jpg, max_dim=800, quality=80)
         if not ok:
             out_json({"ok": False, "code": "crop_failed", "error": err})
             return 1
 
-        if not args.allow_upload:
-            crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_png)
+        # Step 1: Check QR code locally FIRST — never upload a circled QR code!
+        qr_text = run_qr(crop_jpg) if shutil.which("zbarimg") else ""
+        if qr_text:
+            out_json({
+                "ok": True,
+                "kind": "qr",
+                "qrText": qr_text,
+                "url": qr_text if qr_text.startswith(("http://", "https://")) else "",
+            })
+            return 0
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            f_qr = pool.submit(run_qr, crop_jpg) if shutil.which("zbarimg") else None
-            f_up = pool.submit(upload_catbox_for_handoff, crop_jpg) if args.allow_upload else None
-
-            qr_text = f_qr.result() if f_qr else ""
-            if qr_text:
-                out_json({
-                    "ok": True,
-                    "kind": "qr",
-                    "qrText": qr_text,
-                    "url": qr_text if qr_text.startswith(("http://", "https://")) else "",
-                })
-                return 0
-
-            img_url = f_up.result() if f_up else ""
-
+        # Step 2: Only if NO QR code was found, either upload (opt-in, 60-min expiry) or copy locally
         hl = "ru" if str(args.hl).lower().startswith("ru") else "en"
+        img_url = upload_tmpfiles_60m(crop_jpg) if args.allow_upload else ""
         if img_url:
-            enc = urllib.parse.quote(img_url, safe="")
-            if args.engine == "yandex":
-                target_url = f"https://yandex.com/images/search?rpt=imageview&url={enc}"
-            elif args.engine == "bing":
-                target_url = f"https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:{enc}"
-            else:
-                target_url = f"https://lens.google.com/uploadbyurl?url={enc}&hl={hl}"
+            target_url = _visual_search_url(args.engine, hl, img_url)
             method = "upload"
         else:
+            crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_png)
             copy_image_to_clipboard(crop_png if os.path.exists(crop_png) else crop_jpg)
-            target_url = {
-                "yandex": "https://yandex.com/images/",
-                "bing": "https://www.bing.com/visualsearch",
-            }.get(args.engine, "https://lens.google.com/")
+            target_url = _visual_search_url(args.engine, hl, "")
             method = "clipboard"
 
         sel_cx = args.sel_cx if args.sel_cx >= 0.0 else (args.rx + args.rw * 0.5)
@@ -1589,10 +1174,17 @@ def cmd_lens_popup(args):
 
 
 def cmd_ocr_crop(args):
-    """Fast crop + upscaled tesseract OCR (with automatic QR fallback)."""
+    """Fast crop + upscaled tesseract OCR or local QR scan with explicit missing-tool codes."""
     if not args.source or not os.path.exists(args.source):
         out_json({"ok": False, "code": "no_source", "error": "Frozen capture image not found."})
         return 1
+    if args.mode == "qr" and not shutil.which("zbarimg"):
+        out_json({"ok": False, "code": "no_zbar", "error": "zbarimg (zbar) is not installed."})
+        return 1
+    if args.mode in ("ocr", "search_text") and not shutil.which("tesseract"):
+        out_json({"ok": False, "code": "no_tesseract", "error": "tesseract is not installed."})
+        return 1
+
     with tempfile.TemporaryDirectory(prefix="serp-lens-") as tmp_dir:
         crop_png = os.path.join(tmp_dir, "ocr.png")
         ok, err = crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_png, upscale_for_ocr=True)
@@ -1606,7 +1198,7 @@ def cmd_ocr_crop(args):
                 return 1
             out_json({"ok": True, "kind": "qr", "text": val})
             return 0
-        txt = run_ocr(crop_png, args.lang)
+        txt = run_ocr(crop_png, args.lang, args.cache_dir)
         if not txt:
             qval = run_qr(crop_png)
             if qval:
@@ -1620,12 +1212,6 @@ def cmd_ocr_crop(args):
 
 def cmd_open_app(url, profile_dir="", sel_cx=-1.0, screen_name=""):
     ok = open_floating_app_window(url, profile_dir, sel_cx=sel_cx, screen_name=screen_name)
-    out_json({"ok": ok})
-    return 0 if ok else 1
-
-
-def cmd_copy_image(img_path):
-    ok = copy_image_to_clipboard(img_path)
     out_json({"ok": ok})
     return 0 if ok else 1
 
@@ -1644,7 +1230,7 @@ def capture_with_slurp(dst_png, upscale_for_ocr=False):
     )
     if sl.returncode != 0 or not (sl.stdout or "").strip():
         return False, "cancelled", ""
-    gr = subprocess.run([grim, "-g", sl.stdout.strip(), dst_png], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
+    gr = subprocess.run([grim, "-g", sl.stdout.strip(), "-l", "0", dst_png], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
     if gr.returncode != 0 or not os.path.exists(dst_png):
         return False, "grim_failed", (gr.stderr or "grim failed.").strip()
     if upscale_for_ocr:
@@ -1661,6 +1247,13 @@ def capture_with_slurp(dst_png, upscale_for_ocr=False):
 
 
 def cmd_process_slurp(args):
+    if args.mode == "qr" and not shutil.which("zbarimg"):
+        out_json({"ok": False, "code": "no_zbar", "error": "zbarimg (zbar) is not installed."})
+        return 1
+    if args.mode in ("ocr", "search_text") and not shutil.which("tesseract"):
+        out_json({"ok": False, "code": "no_tesseract", "error": "tesseract is not installed."})
+        return 1
+
     upscale = args.mode in ("ocr", "search_text")
     with tempfile.TemporaryDirectory(prefix="serp-lens-") as tmp_dir:
         crop_png = os.path.join(tmp_dir, "crop.png")
@@ -1676,7 +1269,7 @@ def cmd_process_slurp(args):
             out_json({"ok": True, "kind": "qr", "text": val})
             return 0
         if args.mode in ("ocr", "search_text"):
-            txt = run_ocr(crop_png, args.lang)
+            txt = run_ocr(crop_png, args.lang, args.cache_dir)
             if not txt:
                 qval = run_qr(crop_png)
                 if qval:
@@ -1686,14 +1279,19 @@ def cmd_process_slurp(args):
                 return 1
             out_json({"ok": True, "kind": args.mode, "text": txt})
             return 0
-        # visual slurp
-        img_url = upload_catbox_for_handoff(crop_png) if args.allow_upload else ""
+
+        # Visual slurp: decode QR locally first before any upload!
+        qval = run_qr(crop_png) if shutil.which("zbarimg") else ""
+        if qval:
+            out_json({"ok": True, "kind": "qr", "text": qval})
+            return 0
+        hl = "ru" if str(args.hl).lower().startswith("ru") else "en"
+        img_url = upload_tmpfiles_60m(crop_png) if args.allow_upload else ""
         if img_url:
-            enc = urllib.parse.quote(img_url, safe="")
-            out_json({"ok": True, "kind": "visual", "url": f"https://lens.google.com/uploadbyurl?url={enc}", "method": "upload"})
+            out_json({"ok": True, "kind": "visual", "url": _visual_search_url(args.engine, hl, img_url), "method": "upload"})
             return 0
         copy_image_to_clipboard(crop_png)
-        out_json({"ok": True, "kind": "visual", "url": "https://lens.google.com/", "method": "clipboard"})
+        out_json({"ok": True, "kind": "visual", "url": _visual_search_url(args.engine, hl, ""), "method": "clipboard"})
         return 0
 
 
@@ -1701,7 +1299,8 @@ def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("langs")
+    p_la = sub.add_parser("langs")
+    p_la.add_argument("--cache-dir", default="")
 
     p_fr = sub.add_parser("freeze")
     p_fr.add_argument("out_dir")
@@ -1710,23 +1309,7 @@ def main():
     p_wd = sub.add_parser("words")
     p_wd.add_argument("source")
     p_wd.add_argument("--lang", default="eng")
-
-    p_an = sub.add_parser("analyze")
-    p_an.add_argument("--lang", default="eng")
-    p_an.add_argument("--source", required=True)
-    p_an.add_argument("--crop-out", required=True)
-    p_an.add_argument("--rx", type=float, required=True)
-    p_an.add_argument("--ry", type=float, required=True)
-    p_an.add_argument("--rw", type=float, required=True)
-    p_an.add_argument("--rh", type=float, required=True)
-    p_an.add_argument("--allow-network", action="store_true")
-
-    p_st = sub.add_parser("search-text")
-    p_st.add_argument("--query", required=True)
-
-    p_ho = sub.add_parser("handoff")
-    p_ho.add_argument("crop_path")
-    p_ho.add_argument("--engine", default="lens")
+    p_wd.add_argument("--cache-dir", default="")
 
     p_lp = sub.add_parser("lens-popup")
     p_lp.add_argument("--source", required=True)
@@ -1752,6 +1335,7 @@ def main():
     p_oc = sub.add_parser("ocr-crop")
     p_oc.add_argument("--mode", choices=["ocr", "qr", "search_text"], default="ocr")
     p_oc.add_argument("--lang", default="eng")
+    p_oc.add_argument("--cache-dir", default="")
     p_oc.add_argument("--source", required=True)
     p_oc.add_argument("--rx", type=float, required=True)
     p_oc.add_argument("--ry", type=float, required=True)
@@ -1764,28 +1348,22 @@ def main():
     p_oa.add_argument("--sel-cx", type=float, default=-1.0)
     p_oa.add_argument("--screen", default="")
 
-    p_ci = sub.add_parser("copy-image")
-    p_ci.add_argument("image")
-
     p_pr = sub.add_parser("process")
     p_pr.add_argument("--mode", choices=["ocr", "qr", "search_text", "visual"], required=True)
     p_pr.add_argument("--lang", default="eng")
+    p_pr.add_argument("--cache-dir", default="")
+    p_pr.add_argument("--engine", default="lens")
+    p_pr.add_argument("--hl", default="en")
     p_pr.add_argument("--slurp", action="store_true")
     p_pr.add_argument("--allow-upload", action="store_true")
 
     args = parser.parse_args()
     if args.cmd == "langs":
-        return cmd_langs()
+        return cmd_langs(args.cache_dir)
     if args.cmd == "freeze":
         return cmd_freeze(args.out_dir, args.outputs)
     if args.cmd == "words":
-        return cmd_words(args.source, args.lang)
-    if args.cmd == "analyze":
-        return cmd_analyze(args)
-    if args.cmd == "search-text":
-        return cmd_search_text(args.query)
-    if args.cmd == "handoff":
-        return cmd_handoff(args.crop_path, args.engine)
+        return cmd_words(args.source, args.lang, args.cache_dir)
     if args.cmd == "lens-popup":
         return cmd_lens_popup(args)
     if args.cmd == "lens-helper":
@@ -1794,8 +1372,6 @@ def main():
         return cmd_ocr_crop(args)
     if args.cmd == "open-app":
         return cmd_open_app(args.url, args.profile_dir, sel_cx=args.sel_cx, screen_name=args.screen)
-    if args.cmd == "copy-image":
-        return cmd_copy_image(args.image)
     if args.cmd == "process":
         return cmd_process_slurp(args)
     return 1

@@ -106,7 +106,7 @@
         "type": "switch",
         "label": "@settings.visualUpload",
         "description": "@settings.visualUploadDesc",
-        "default": true
+        "default": false
       },
       {
         "key": "textSearchEngine",

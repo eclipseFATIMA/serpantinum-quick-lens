@@ -20,7 +20,7 @@ PluginMain {
         var e = plugin ? String(plugin.setting("visualEngine", "lens") || "lens") : "lens";
         return ["lens", "yandex", "bing"].indexOf(e) >= 0 ? e : "lens";
     }
-    readonly property bool visualUpload: plugin ? !!plugin.setting("visualUpload", true) : true
+    readonly property bool visualUpload: plugin ? !!plugin.setting("visualUpload", false) : false
     readonly property string textSearchEngine: {
         var e = plugin ? String(plugin.setting("textSearchEngine", "google") || "google") : "google";
         return ["google", "duckduckgo", "yandex"].indexOf(e) >= 0 ? e : "google";
@@ -50,21 +50,6 @@ PluginMain {
     // Live Text word boxes per screen
     property var screenWords: ({})
 
-    // Integrated Android-style result sheet state (right inside OverlayWindow!)
-    property bool sheetOpen: false
-    property bool sheetLoading: false
-    property bool handoffLoading: false
-    property string sheetScreen: ""
-    property string sheetError: ""
-    property string sheetCropPath: ""
-    property int sheetCropSeq: 0
-    property string sheetQuery: ""
-    property string sheetBestGuess: ""
-    property string sheetOcrText: ""
-    property string sheetQrText: ""
-    property var sheetVisualMatches: []
-    property var sheetWebResults: []
-
     // Persistent history
     property var history: []
 
@@ -72,6 +57,11 @@ PluginMain {
     property string _pendingCaptureMode: ""
     property bool _pendingForceSlurp: false
     property int _analyzeToken: 0
+    property int _activeActionToken: 0
+    property string _activeActionMode: ""
+    property var _activeActionCallback: null
+    property real _activeActionSelCx: -1.0
+    property string _activeActionScreen: ""
 
     function _t(key, fallback) {
         return plugin ? plugin.t(key, fallback) : fallback;
@@ -79,6 +69,21 @@ PluginMain {
 
     function _backendPath() {
         return plugin ? (plugin.path + "/ocr_backend.py") : "";
+    }
+
+    function _cacheDir() {
+        return plugin ? String(plugin.cacheDir || "") : "";
+    }
+
+    function _errorForCode(code, fallbackMsg) {
+        var c = String(code || "");
+        if (c === "no_tesseract") return _t("error.noTesseract", "tesseract is not installed.");
+        if (c === "no_zbar") return _t("error.noZbar", "zbarimg (zbar) is not installed.");
+        if (c === "no_grim") return _t("error.noGrim", "grim is not installed.");
+        if (c === "no_capture_tools") return _t("error.noCapture", "grim and slurp are required.");
+        if (c === "empty_ocr") return _t("error.emptyOcr", "No text found in the selected area.");
+        if (c === "no_qr") return _t("error.noQr", "No QR code found in the selected area.");
+        return fallbackMsg || _t("error.failed", "Recognition failed.");
     }
 
     function clearError() {
@@ -92,7 +97,9 @@ PluginMain {
 
     function refreshCapabilities() {
         if (!plugin || !canExec || _unloading) return;
-        plugin.exec(["python3", _backendPath(), "langs"], function(code, stdout) {
+        var argv = ["python3", _backendPath(), "langs"];
+        if (_cacheDir() !== "") argv.push("--cache-dir", _cacheDir());
+        plugin.exec(argv, function(code, stdout) {
             if (_unloading) return;
             if (code !== 0 || !stdout) return;
             try {
@@ -124,11 +131,6 @@ PluginMain {
         }
     }
 
-    function copyCroppedImage() {
-        if (!plugin || !canExec || sheetCropPath === "") return;
-        plugin.exec(["python3", _backendPath(), "copy-image", sheetCropPath], null);
-    }
-
     function _uiLocale() {
         var loc = String(Qt.locale().name || "en");
         return loc.indexOf("ru") === 0 ? "ru" : "en";
@@ -137,7 +139,7 @@ PluginMain {
     function openFloatingApp(url, selCx, screenName) {
         if (!plugin || !url || !Helpers.isHttpUrl(url)) return;
         if (canExec) {
-            var argv = ["python3", _backendPath(), "open-app", url, "--profile-dir", plugin.cacheDir + "/lens-profile"];
+            var argv = ["python3", _backendPath(), "open-app", url, "--profile-dir", _cacheDir() + "/lens-profile"];
             if (typeof selCx === "number" && selCx >= 0 && selCx <= 1) argv.push("--sel-cx", String(selCx));
             if (screenName) argv.push("--screen", String(screenName));
             plugin.exec(argv, null);
@@ -161,168 +163,181 @@ PluginMain {
         });
     }
 
+    function cancelActiveAction() {
+        _analyzeToken++;
+        _activeActionToken = 0;
+        _activeActionCallback = null;
+        overlayWorking = false;
+        if (actionProc.running) {
+            actionProc.signal(15);
+            actionProc.running = false;
+        }
+    }
+
     function runFloatingLensSelection(screenName, mode, rx, ry, rw, rh, cb) {
         if (!plugin || !canExec || _unloading) return;
         var srcPath = frozenPathForScreen(screenName);
         if (srcPath === "") return;
 
         var m = ["ocr", "qr", "search_text", "visual"].indexOf(mode) >= 0 ? mode : "visual";
+        if (_capsLoaded && (m === "ocr" || m === "search_text") && !hasTesseract) {
+            var tErr = _t("error.noTesseract", "tesseract is not installed.");
+            errorText = tErr;
+            if (cb) cb(false, tErr);
+            return;
+        }
+        if (_capsLoaded && m === "qr" && !hasZbar) {
+            var zErr = _t("error.noZbar", "zbarimg (zbar) is not installed.");
+            errorText = zErr;
+            if (cb) cb(false, zErr);
+            return;
+        }
+
+        cancelActiveAction();
         activeMode = m;
         overlayWorking = true;
         overlayQrText = "";
         var token = ++_analyzeToken;
+        _activeActionToken = token;
+        _activeActionMode = m;
+        _activeActionCallback = cb || null;
+        _activeActionSelCx = rx + rw * 0.5;
+        _activeActionScreen = String(screenName || "");
 
+        var argv;
         if (m === "visual") {
-            var selCx = rx + rw * 0.5;
-            var argv = [
+            argv = [
                 "python3", _backendPath(), "lens-popup",
                 "--source", srcPath,
                 "--rx", String(rx),
                 "--ry", String(ry),
                 "--rw", String(rw),
                 "--rh", String(rh),
-                "--sel-cx", String(selCx),
-                "--screen", String(screenName || ""),
+                "--sel-cx", String(_activeActionSelCx),
+                "--screen", _activeActionScreen,
                 "--engine", visualEngine,
                 "--hl", _uiLocale(),
-                "--profile-dir", plugin.cacheDir + "/lens-profile"
+                "--profile-dir", _cacheDir() + "/lens-profile"
             ];
             if (visualUpload && canNetwork) argv.push("--allow-upload");
-
-            plugin.exec(argv, function(code, stdout) {
-                if (_unloading || token !== _analyzeToken) return;
-                overlayWorking = false;
-                var data = null;
-                try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
-                if (code !== 0 || !data || !data.ok) {
-                    var err = (data && data.error) ? String(data.error) : _t("error.failed", "Recognition failed.");
-                    if (cb) cb(false, err);
-                    return;
-                }
-                if (data.kind === "qr" && data.qrText) {
-                    var qtxt = String(data.qrText);
-                    overlayQrText = qtxt;
-                    copyText(qtxt);
-                    var qUrl = Helpers.isHttpUrl(qtxt);
-                    _pushHistory({
-                        id: Date.now() + "_" + Math.floor(Math.random() * 10000),
-                        kind: "qr",
-                        text: qtxt,
-                        url: qUrl ? qtxt : "",
-                        isUrl: qUrl,
-                        timestamp: Qt.formatTime(new Date(), "hh:mm")
-                    });
-                    if (qUrl && autoOpenQr) openExternalUrl(qtxt);
-                    justSucceeded = true;
-                    lastSummary = Helpers.previewText(qtxt, 72);
-                    successBadgeTimer.restart();
-                    if (cb) cb(true, "qr");
-                    return;
-                }
-
-                // Floating 460x740 Google Lens mini-window opened via uploadbyurl! Close overlay cleanly.
-                var engName = Helpers.engineLabel(visualEngine);
-                _pushHistory({
-                    id: Date.now() + "_" + Math.floor(Math.random() * 10000),
-                    kind: "visual",
-                    text: engName,
-                    url: String(data.url || ""),
-                    isUrl: !!data.url,
-                    timestamp: Qt.formatTime(new Date(), "hh:mm")
-                });
-                justSucceeded = true;
-                lastSummary = engName;
-                successBadgeTimer.restart();
-                if (data.method === "clipboard" && notifyResults && plugin) {
-                    plugin.notify(_t("notify.visualTitle", "Visual search"), _t("notify.visualPaste", "Image copied — press Ctrl+V"), { icon: "edit-find" });
-                }
-                closeOverlay();
-            });
-            return;
+        } else {
+            argv = [
+                "python3", _backendPath(), "ocr-crop",
+                "--mode", m,
+                "--lang", ocrLang || "eng",
+                "--source", srcPath,
+                "--rx", String(rx),
+                "--ry", String(ry),
+                "--rw", String(rw),
+                "--rh", String(rh)
+            ];
+            if (_cacheDir() !== "") argv.push("--cache-dir", _cacheDir());
         }
 
-        // Fast OCR / QR / Text search mode (~0.3s)
-        var argvOcr = [
-            "python3", _backendPath(), "ocr-crop",
-            "--mode", m,
-            "--lang", ocrLang || "eng",
-            "--source", srcPath,
-            "--rx", String(rx),
-            "--ry", String(ry),
-            "--rw", String(rw),
-            "--rh", String(rh)
-        ];
-        plugin.exec(argvOcr, function(code, stdout) {
-            if (_unloading || token !== _analyzeToken) return;
-            overlayWorking = false;
-            var data = null;
-            try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
+        actionProc.command = argv;
+        actionProc.running = true;
+    }
+
+    function _handleActionOutput(code, stdout) {
+        var token = _activeActionToken;
+        var m = _activeActionMode;
+        var cb = _activeActionCallback;
+        _activeActionToken = 0;
+        _activeActionCallback = null;
+        if (_unloading || token === 0 || token !== _analyzeToken) return;
+        overlayWorking = false;
+
+        var data = null;
+        try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
+
+        if (m === "visual") {
             if (code !== 0 || !data || !data.ok) {
-                var err = (data && data.error) ? String(data.error) : _t("error.emptyOcr", "No text found in the selected area.");
+                var err = _errorForCode(data ? data.code : "", data ? String(data.error || "") : "");
                 if (cb) cb(false, err);
                 return;
             }
-            var kind = String(data.kind || m);
-            var txt = String(data.text || "").trim();
-            if (txt === "") {
-                if (cb) cb(false, _t("error.emptyOcr", "No text found in the selected area."));
+            if (data.kind === "qr" && data.qrText) {
+                var qtxt = String(data.qrText);
+                overlayQrText = qtxt;
+                copyText(qtxt);
+                var qUrl = Helpers.isHttpUrl(qtxt);
+                _pushHistory({
+                    id: Date.now() + "_" + Math.floor(Math.random() * 10000),
+                    kind: "qr",
+                    text: qtxt,
+                    url: qUrl ? qtxt : "",
+                    isUrl: qUrl,
+                    timestamp: Qt.formatTime(new Date(), "hh:mm")
+                });
+                if (qUrl && autoOpenQr) openExternalUrl(qtxt);
+                justSucceeded = true;
+                lastSummary = Helpers.previewText(qtxt, 72);
+                successBadgeTimer.restart();
+                if (cb) cb(true, "qr");
                 return;
             }
-            copyText(txt);
-            var isUrl = Helpers.isHttpUrl(txt);
+
+            var engName = Helpers.engineLabel(visualEngine);
             _pushHistory({
                 id: Date.now() + "_" + Math.floor(Math.random() * 10000),
-                kind: kind,
-                text: txt,
-                url: isUrl ? txt : "",
-                isUrl: isUrl,
+                kind: "visual",
+                text: engName,
+                url: String(data.url || ""),
+                isUrl: !!data.url,
                 timestamp: Qt.formatTime(new Date(), "hh:mm")
             });
             justSucceeded = true;
-            lastSummary = Helpers.previewText(txt, 72);
+            lastSummary = engName;
             successBadgeTimer.restart();
-            if (kind === "qr") {
-                overlayQrText = txt;
-                if (isUrl && autoOpenQr) openExternalUrl(txt);
-                if (cb) cb(true, "qr");
-            } else if (kind === "search_text") {
-                searchWebTextFloating(txt, rx + rw * 0.5, screenName);
-                closeOverlay();
-            } else {
-                if (notifyResults && plugin) {
-                    plugin.notify(_t("notify.ocrTitle", "Text copied"), Helpers.previewText(txt, 90), { icon: "edit-copy" });
-                }
-                if (cb) cb(true, "ocr");
+            if (data.method === "clipboard" && notifyResults && plugin) {
+                plugin.notify(_t("notify.visualTitle", "Visual search"), _t("notify.visualPaste", "Image copied — press Ctrl+V"), { icon: "edit-find" });
             }
+            closeOverlay();
+            return;
+        }
+
+        if (code !== 0 || !data || !data.ok) {
+            var oErr = _errorForCode(data ? data.code : "", data ? String(data.error || "") : _t("error.emptyOcr", "No text found in the selected area."));
+            if (cb) cb(false, oErr);
+            return;
+        }
+        var kind = String(data.kind || m);
+        var txt = String(data.text || "").trim();
+        if (txt === "") {
+            if (cb) cb(false, _t("error.emptyOcr", "No text found in the selected area."));
+            return;
+        }
+        copyText(txt);
+        var isUrl = Helpers.isHttpUrl(txt);
+        _pushHistory({
+            id: Date.now() + "_" + Math.floor(Math.random() * 10000),
+            kind: kind,
+            text: txt,
+            url: isUrl ? txt : "",
+            isUrl: isUrl,
+            timestamp: Qt.formatTime(new Date(), "hh:mm")
         });
+        justSucceeded = true;
+        lastSummary = Helpers.previewText(txt, 72);
+        successBadgeTimer.restart();
+        if (kind === "qr") {
+            overlayQrText = txt;
+            if (isUrl && autoOpenQr) openExternalUrl(txt);
+            if (cb) cb(true, "qr");
+        } else if (kind === "search_text") {
+            searchWebTextFloating(txt, _activeActionSelCx, _activeActionScreen);
+            closeOverlay();
+        } else {
+            if (notifyResults && plugin) {
+                plugin.notify(_t("notify.ocrTitle", "Text copied"), Helpers.previewText(txt, 90), { icon: "edit-copy" });
+            }
+            if (cb) cb(true, "ocr");
+        }
     }
 
     function openExternalUrl(url) {
         if (!plugin || !url || !Helpers.isHttpUrl(url)) return;
         plugin.openUrl(url);
-    }
-
-    function openVisualHandoff(engineKey) {
-        if (!plugin || !canExec || sheetCropPath === "" || handoffLoading) return;
-        var eng = engineKey || visualEngine;
-        if (!visualUpload || !canNetwork) {
-            copyCroppedImage();
-            plugin.openUrl(Helpers.buildVisualHomeUrl(eng));
-            return;
-        }
-        handoffLoading = true;
-        plugin.exec(["python3", _backendPath(), "handoff", sheetCropPath, "--engine", eng], function(code, stdout) {
-            if (_unloading) return;
-            handoffLoading = false;
-            try {
-                var d = JSON.parse(String(stdout || "").trim());
-                if (d && d.ok && d.url) {
-                    plugin.openUrl(d.url);
-                    return;
-                }
-            } catch (e) {}
-            plugin.openUrl(Helpers.buildVisualHomeUrl(eng));
-        });
     }
 
     function searchWebText(text) {
@@ -348,20 +363,6 @@ PluginMain {
         });
     }
 
-    function clearSheet() {
-        _analyzeToken++;
-        sheetOpen = false;
-        sheetLoading = false;
-        handoffLoading = false;
-        sheetError = "";
-        sheetQuery = "";
-        sheetBestGuess = "";
-        sheetOcrText = "";
-        sheetQrText = "";
-        sheetVisualMatches = [];
-        sheetWebResults = [];
-    }
-
     function startCapture(mode, forceSlurp) {
         if (!plugin || !canExec) {
             errorText = _t("error.noExec", "Command execution permission is required.");
@@ -370,6 +371,23 @@ PluginMain {
         if (busy) return false;
 
         var m = ["ocr", "qr", "search_text", "visual"].indexOf(mode) >= 0 ? mode : "visual";
+        if (_capsLoaded && !hasGrim) {
+            errorText = _t("error.noGrim", "grim is not installed.");
+            return false;
+        }
+        if (_capsLoaded && (forceSlurp || selectionMode === "slurp") && !hasSlurp) {
+            errorText = _t("error.noCapture", "grim and slurp are required.");
+            return false;
+        }
+        if (_capsLoaded && (m === "ocr" || m === "search_text") && !hasTesseract) {
+            errorText = _t("error.noTesseract", "tesseract is not installed.");
+            return false;
+        }
+        if (_capsLoaded && m === "qr" && !hasZbar) {
+            errorText = _t("error.noZbar", "zbarimg (zbar) is not installed.");
+            return false;
+        }
+
         activeMode = m;
         errorText = "";
         _pendingCaptureMode = m;
@@ -393,10 +411,10 @@ PluginMain {
     function _freezeAndOpenOverlay(mode) {
         busy = true;
         activeMode = mode;
-        clearSheet();
+        cancelActiveAction();
         screenWords = ({});
 
-        var argv = ["python3", _backendPath(), "freeze", plugin.cacheDir];
+        var argv = ["python3", _backendPath(), "freeze", _cacheDir()];
         var screens = Quickshell.screens || [];
         for (var i = 0; i < screens.length; i++) {
             if (screens[i] && screens[i].name) {
@@ -411,7 +429,7 @@ PluginMain {
             try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
 
             if (code !== 0 || !data || !data.ok || !data.files) {
-                errorText = (data && data.error) ? String(data.error) : _t("error.captureFailed", "Could not capture screen.");
+                errorText = _errorForCode(data ? data.code : "", data ? String(data.error || "") : _t("error.captureFailed", "Could not capture screen."));
                 return;
             }
             frozenFiles = data.files;
@@ -419,15 +437,19 @@ PluginMain {
             plugin.windows.open("overlay");
 
             var seqSnap = freezeSeq;
-            for (var key in data.files) {
-                _indexScreenWords(key, data.files[key], seqSnap);
+            if (!_capsLoaded || hasTesseract) {
+                for (var key in data.files) {
+                    _indexScreenWords(key, data.files[key], seqSnap);
+                }
             }
         });
     }
 
     function _indexScreenWords(screenKey, imgPath, seqSnap) {
         if (!plugin || !canExec || !imgPath || _unloading) return;
-        plugin.exec(["python3", _backendPath(), "words", imgPath, "--lang", ocrLang || "eng"], function(code, stdout) {
+        var argv = ["python3", _backendPath(), "words", imgPath, "--lang", ocrLang || "eng"];
+        if (_cacheDir() !== "") argv.push("--cache-dir", _cacheDir());
+        plugin.exec(argv, function(code, stdout) {
             if (_unloading || seqSnap !== freezeSeq) return;
             if (code !== 0 || !stdout) return;
             try {
@@ -458,150 +480,11 @@ PluginMain {
     }
 
     function closeOverlay() {
-        clearSheet();
-        overlayWorking = false;
+        cancelActiveAction();
         overlayQrText = "";
         screenWords = ({});
         if (plugin) plugin.windows.close("overlay");
         _cleanupTempFiles();
-    }
-
-    // Ultra-fast parallel (~1.5s) analysis directly inside the integrated overlay sheet!
-    function analyzeOverlaySelection(screenName, rx, ry, rw, rh) {
-        if (!plugin || !canExec || _unloading) return;
-        var srcPath = frozenPathForScreen(screenName);
-        if (srcPath === "") return;
-
-        var token = ++_analyzeToken;
-        var cropDst = plugin.cacheDir + "/crop_" + token + ".jpg";
-
-        sheetScreen = screenName || "";
-        sheetOpen = true;
-        sheetLoading = true;
-        handoffLoading = false;
-        sheetError = "";
-        sheetQuery = "";
-        sheetBestGuess = "";
-        sheetOcrText = "";
-        sheetQrText = "";
-        sheetVisualMatches = [];
-        sheetWebResults = [];
-
-        var argv = [
-            "python3", _backendPath(), "analyze",
-            "--lang", ocrLang || "eng",
-            "--source", srcPath,
-            "--crop-out", cropDst,
-            "--rx", String(rx),
-            "--ry", String(ry),
-            "--rw", String(rw),
-            "--rh", String(rh)
-        ];
-        if (canNetwork) argv.push("--allow-network");
-
-        plugin.exec(argv, function(code, stdout) {
-            if (_unloading || token !== _analyzeToken) return;
-            sheetLoading = false;
-
-            var data = null;
-            try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
-            if (code !== 0 || !data || !data.ok) {
-                sheetError = (data && data.error) ? String(data.error) : _t("error.failed", "Recognition failed.");
-                return;
-            }
-
-            sheetCropPath = String(data.cropPath || "");
-            sheetCropSeq++;
-            sheetOcrText = String(data.ocrText || "");
-            sheetQrText = String(data.qrText || "");
-            sheetBestGuess = String(data.bestGuess || "");
-            sheetVisualMatches = Array.isArray(data.visualMatches) ? data.visualMatches : [];
-            sheetWebResults = Array.isArray(data.webResults) ? data.webResults : [];
-            sheetQuery = sheetBestGuess || (sheetOcrText ? sheetOcrText.split("\n")[0].slice(0, 90) : "");
-
-            if (sheetQrText !== "") {
-                copyText(sheetQrText);
-                var qUrl = Helpers.isHttpUrl(sheetQrText);
-                _pushHistory({
-                    id: Date.now() + "_" + Math.floor(Math.random() * 10000),
-                    kind: "qr",
-                    text: sheetQrText,
-                    url: qUrl ? sheetQrText : "",
-                    isUrl: qUrl,
-                    timestamp: Qt.formatTime(new Date(), "hh:mm")
-                });
-                if (qUrl && autoOpenQr) openExternalUrl(sheetQrText);
-            } else if (sheetBestGuess !== "" || sheetVisualMatches.length > 0) {
-                var topTitle = sheetBestGuess || sheetVisualMatches[0].title;
-                var topUrl = sheetVisualMatches.length > 0 ? sheetVisualMatches[0].url : Helpers.buildTextSearchUrl(textSearchEngine, topTitle);
-                _pushHistory({
-                    id: Date.now() + "_" + Math.floor(Math.random() * 10000),
-                    kind: "visual",
-                    text: topTitle,
-                    url: topUrl,
-                    isUrl: true,
-                    timestamp: Qt.formatTime(new Date(), "hh:mm")
-                });
-            } else if (sheetOcrText !== "") {
-                copyText(sheetOcrText);
-                var oUrl = Helpers.isHttpUrl(sheetOcrText);
-                _pushHistory({
-                    id: Date.now() + "_" + Math.floor(Math.random() * 10000),
-                    kind: "ocr",
-                    text: sheetOcrText,
-                    url: oUrl ? sheetOcrText : "",
-                    isUrl: oUrl,
-                    timestamp: Qt.formatTime(new Date(), "hh:mm")
-                });
-            }
-
-            justSucceeded = true;
-            lastSummary = sheetBestGuess || Helpers.previewText(sheetQrText || sheetOcrText || "Quick Lens", 70);
-            successBadgeTimer.restart();
-        });
-    }
-
-    function searchTextInSheet(screenName, queryText) {
-        if (!plugin || !canExec || _unloading) return;
-        var q = String(queryText || "").trim();
-        if (q === "") return;
-
-        var token = ++_analyzeToken;
-        sheetScreen = screenName || sheetScreen;
-        sheetOpen = true;
-        sheetLoading = true;
-        sheetError = "";
-        sheetQuery = q;
-        sheetBestGuess = "";
-        sheetVisualMatches = [];
-        sheetWebResults = [];
-
-        if (!canNetwork) {
-            sheetLoading = false;
-            sheetError = _t("error.noNetwork", "Network permission is disabled.");
-            return;
-        }
-
-        plugin.exec(["python3", _backendPath(), "search-text", "--query", q], function(code, stdout) {
-            if (_unloading || token !== _analyzeToken) return;
-            sheetLoading = false;
-            var data = null;
-            try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
-            if (code !== 0 || !data || !data.ok) {
-                sheetError = (data && data.error) ? String(data.error) : _t("error.failed", "Search failed.");
-                return;
-            }
-            sheetWebResults = Array.isArray(data.webResults) ? data.webResults : [];
-            sheetVisualMatches = Array.isArray(data.visualMatches) ? data.visualMatches : [];
-            _pushHistory({
-                id: Date.now() + "_" + Math.floor(Math.random() * 10000),
-                kind: "search_text",
-                text: q,
-                url: Helpers.buildTextSearchUrl(textSearchEngine, q),
-                isUrl: true,
-                timestamp: Qt.formatTime(new Date(), "hh:mm")
-            });
-        });
     }
 
     function _runSlurpCapture(mode) {
@@ -614,8 +497,11 @@ PluginMain {
             "python3", _backendPath(), "process",
             "--mode", mode,
             "--lang", ocrLang || "eng",
+            "--engine", visualEngine,
+            "--hl", _uiLocale(),
             "--slurp"
         ];
+        if (_cacheDir() !== "") argv.push("--cache-dir", _cacheDir());
         if (mode === "visual" && visualUpload && canNetwork) argv.push("--allow-upload");
 
         plugin.exec(argv, function(code, stdout) {
@@ -625,14 +511,17 @@ PluginMain {
             try { data = JSON.parse(String(stdout || "").trim()); } catch (e) {}
             if (!data || !data.ok) {
                 if (data && data.code === "cancelled") return;
-                errorText = (data && data.error) ? String(data.error) : _t("error.failed", "Recognition failed.");
+                errorText = _errorForCode(data ? data.code : "", data ? String(data.error || "") : "");
                 return;
             }
             var kind = String(data.kind || mode);
             justSucceeded = true;
             successBadgeTimer.restart();
             if (kind === "visual" && data.url) {
-                plugin.openUrl(data.url);
+                openFloatingApp(data.url, -1, "");
+                if (data.method === "clipboard" && notifyResults && plugin) {
+                    plugin.notify(_t("notify.visualTitle", "Visual search"), _t("notify.visualPaste", "Image copied — press Ctrl+V"), { icon: "edit-find" });
+                }
                 return;
             }
             var txt = String(data.text || "").trim();
@@ -647,7 +536,7 @@ PluginMain {
                 isUrl: isUrl,
                 timestamp: Qt.formatTime(new Date(), "hh:mm")
             });
-            if (kind === "search_text") searchWebText(txt);
+            if (kind === "search_text") searchWebTextFloating(txt, -1, "");
             else if (kind === "qr" && isUrl && autoOpenQr) openExternalUrl(txt);
             if (notifyResults && plugin) {
                 plugin.notify(
@@ -665,9 +554,7 @@ PluginMain {
         for (var k in files) {
             if (files[k]) paths.push(String(files[k]));
         }
-        if (sheetCropPath !== "") paths.push(sheetCropPath);
         frozenFiles = ({});
-        sheetCropPath = "";
         if (paths.length > 0 && canExec && plugin) {
             plugin.exec(["rm", "-f"].concat(paths), null);
         }
@@ -700,6 +587,21 @@ PluginMain {
         try {
             historyFile.setText(JSON.stringify(history));
         } catch (e) {}
+    }
+
+    // Cancellable backend process for lens-popup and ocr-crop (stopped immediately on Escape!)
+    Process {
+        id: actionProc
+        running: false
+
+        stdout: StdioCollector {
+            id: actionOut
+            waitForEnd: true
+        }
+
+        onExited: function(code) {
+            root._handleActionOutput(code, actionOut.text);
+        }
     }
 
     Timer {
@@ -739,6 +641,9 @@ PluginMain {
                 mode: root.activeMode,
                 ocrLang: root.ocrLang,
                 availableLangs: root.availableLangs,
+                hasGrim: root.hasGrim,
+                hasTesseract: root.hasTesseract,
+                hasZbar: root.hasZbar,
                 historyCount: root.history.length
             });
         }
@@ -753,6 +658,7 @@ PluginMain {
 
     onUnloading: {
         _unloading = true;
+        cancelActiveAction();
         captureDelayTimer.stop();
         successBadgeTimer.stop();
         if (plugin) plugin.windows.close("overlay");
@@ -761,5 +667,6 @@ PluginMain {
 
     Component.onDestruction: {
         _unloading = true;
+        if (actionProc.running) actionProc.signal(15);
     }
 }

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import Quickshell
 import Quickshell.Wayland
 import qs.sdk
 import "LensHelpers.js" as Helpers
@@ -28,18 +29,17 @@ PluginWindow {
     readonly property string imgPath: mainObj ? mainObj.frozenPathForScreen(screenName) : ""
     readonly property int seq: mainObj ? mainObj.freezeSeq : 0
     readonly property var words: mainObj ? mainObj.wordsForScreen(screenName) : []
-    readonly property bool showSheetHere: !!(mainObj && mainObj.sheetOpen && (mainObj.sheetScreen === "" || mainObj.sheetScreen === root.screenName))
 
     readonly property bool isWorking: !!(mainObj && mainObj.overlayWorking)
     readonly property string qrResult: mainObj ? String(mainObj.overlayQrText || "") : ""
     property string circleMode: mainObj ? mainObj.activeMode : "visual"
 
-    // Freehand circling state (NO frame shown while drawing!)
+    // Freehand circling state (no frame while drawing)
     property bool drawing: false
     property var strokePoints: []
     property real strokeOpacity: 0.0
 
-    // Post-release rounded white corner-bracket frame (appears ONLY AFTER mouse release!)
+    // Post-release rounded white corner-bracket frame
     property bool hasFrame: false
     property real frameOpacity: 0.0
     property real selX: 0
@@ -50,7 +50,7 @@ PluginWindow {
     // Draggable corner handle state
     property string draggingCorner: ""
 
-    // Live Text word selection (double-click word, triple-click line, drag or handles -> Ctrl+C!)
+    // Live Text word selection (double-click word, triple-click line, drag or handles -> Ctrl+C)
     property int hoveredWordIdx: -1
     property bool textSelecting: false
     property string draggingTextHandle: ""
@@ -87,9 +87,6 @@ PluginWindow {
         keyHandler.forceActiveFocus();
         focusRetryTimer.restart();
     }
-
-    readonly property bool dockBottom: !root.hasFrame || ((root.selY + root.selH) < root.height * 0.56)
-    readonly property bool dockLeft: !dockBottom && ((root.selX + root.selW * 0.5) > root.width * 0.50)
 
     NumberAnimation {
         id: introWashAnim
@@ -135,7 +132,7 @@ PluginWindow {
 
     Timer {
         id: toastTimer
-        interval: 1500
+        interval: 1700
         repeat: false
         onTriggered: root.toastMessage = ""
     }
@@ -163,7 +160,7 @@ PluginWindow {
         frameOpacity = 0.0;
         selX = 0; selY = 0; selW = 0; selH = 0;
         clearLiveTextSelection();
-        if (mainObj) mainObj.clearSheet();
+        if (mainObj) mainObj.cancelActiveAction();
         drawCanvas.requestPaint();
     }
 
@@ -208,7 +205,6 @@ PluginWindow {
             var y1 = w.ry * height, y2 = (w.ry + w.rh) * height;
             var dx = (px < x1) ? (x1 - px) : (px > x2 ? (px - x2) : 0);
             var dy = (py < y1) ? (y1 - py) : (py > y2 ? (py - y2) : 0);
-            // Weight vertical distance slightly higher so dragging stays on the intended line
             var score = dx * dx + (dy * 1.6) * (dy * 1.6);
             if (score < bestScore) { bestScore = score; best = i; }
         }
@@ -220,7 +216,6 @@ PluginWindow {
         var wA = words[idxA];
         var wB = words[idxB];
 
-        // Build visual line table from current words
         var lineMap = {};
         var allLines = [];
         for (var i = 0; i < words.length; i++) {
@@ -257,7 +252,6 @@ PluginWindow {
         var by = lB ? lB.cy : (wB.ry + wB.rh * 0.5);
         var rowTol = Math.max(wA.rh, wB.rh, 14 / Math.max(1, height)) * 0.72;
 
-        // Single visual row selection (even if an inline icon split the row into 2 lineIdx segments!)
         if (Math.abs(ay - by) <= rowTol) {
             var minX = Math.min(wA.rx, wB.rx) - 0.002;
             var maxX = Math.max(wA.rx + wA.rw, wB.rx + wB.rw) + 0.002;
@@ -276,7 +270,6 @@ PluginWindow {
             return;
         }
 
-        // Multi-line selection: determine reading-order start & end
         var aFirst = ay < by;
         var startW = aFirst ? wA : wB;
         var endW = aFirst ? wB : wA;
@@ -285,7 +278,6 @@ PluginWindow {
         var pA = (wA.paraIdx !== undefined) ? wA.paraIdx : -1;
         var pB = (wB.paraIdx !== undefined) ? wB.paraIdx : -1;
 
-        // Compute initial column envelope from paragraphs of start & end words
         var colMin = Math.min(wA.rx, wB.rx);
         var colMax = Math.max(wA.rx + wA.rw, wB.rx + wB.rw);
         for (var c = 0; c < allLines.length; c++) {
@@ -296,9 +288,6 @@ PluginWindow {
             }
         }
 
-        // 2-pass column expansion ONLY across lines vertically between startY and endY
-        // that already genuinely overlap [colMin, colMax] (>= 30%): captures indented bullets/code
-        // without EVER pulling in adjacent sidebars or separate panes!
         for (var pass = 0; pass < 2; pass++) {
             for (var e = 0; e < allLines.length; e++) {
                 var el = allLines[e];
@@ -312,7 +301,6 @@ PluginWindow {
             }
         }
 
-        // Select EVERY word in this column between startW and endW (regardless of paraIdx!)
         var selectedLines = [];
         for (var k = 0; k < allLines.length; k++) {
             var ln = allLines[k];
@@ -324,7 +312,6 @@ PluginWindow {
             selectedLines.push(ln);
         }
 
-        // Sort lines top-to-bottom (grouping fragments on the same visual row left-to-right!)
         selectedLines.sort(function(u, v) {
             var tol = Math.max(u.h, v.h, rowTol) * 0.65;
             if (Math.abs(u.cy - v.cy) > tol) return u.cy - v.cy;
@@ -410,8 +397,7 @@ PluginWindow {
     function copyCurrentSelection() {
         var toCopy = "";
         if (selectedLiveText !== "") toCopy = selectedLiveText;
-        else if (mainObj && mainObj.sheetQrText !== "") toCopy = mainObj.sheetQrText;
-        else if (mainObj && mainObj.sheetOcrText !== "") toCopy = mainObj.sheetOcrText;
+        else if (qrResult !== "") toCopy = qrResult;
         if (toCopy !== "" && mainObj) {
             mainObj.recordLiveTextCopy(toCopy);
             showToast(plugin ? plugin.t("popup.copied", "Copied!") : "Copied!");
@@ -475,7 +461,7 @@ PluginWindow {
         acquireOverlayFocus();
     }
 
-    // Escape ALWAYS exits immediately back to desktop!
+    // Escape immediately closes overlay AND aborts any running search/upload!
     Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
@@ -485,7 +471,7 @@ PluginWindow {
     Shortcut {
         sequence: StandardKey.Copy
         context: Qt.ApplicationShortcut
-        enabled: !sheetSearchInput.activeFocus && !quickSearchField.activeFocus && !ocrEdit.activeFocus
+        enabled: !quickSearchField.hasFocus
         onActivated: root.copyCurrentSelection()
     }
 
@@ -498,7 +484,7 @@ PluginWindow {
 
         Keys.onPressed: function(ev) {
             if ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_C) {
-                if (!sheetSearchInput.activeFocus && !quickSearchField.activeFocus && !ocrEdit.activeFocus) {
+                if (!quickSearchField.hasFocus) {
                     if (root.copyCurrentSelection()) ev.accepted = true;
                 }
             }
@@ -515,7 +501,7 @@ PluginWindow {
             smooth: true
         }
 
-        // Android Circle-to-Search Canvas
+        // Circle-to-Search + Live Text Canvas
         Canvas {
             id: drawCanvas
             anchors.fill: parent
@@ -528,7 +514,6 @@ PluginWindow {
                 ctx.fillStyle = "rgba(17, 20, 34, " + dimAlpha.toFixed(3) + ")";
                 ctx.fillRect(0, 0, width, height);
 
-                // Soft bluish-lavender entry wash
                 if (root.introWash > 0.01) {
                     ctx.save();
                     var gWash = ctx.createRadialGradient(width * 0.5, height * 0.5, Math.min(width, height) * 0.15, width * 0.5, height * 0.5, Math.max(width, height) * 0.72);
@@ -540,7 +525,6 @@ PluginWindow {
                     ctx.restore();
                 }
 
-                // Bright cutout + rounded white corner frame ONLY AFTER release!
                 if (root.hasFrame && root.selW > 4 && root.selH > 4 && root.frameOpacity > 0.01) {
                     var bx = root.selX, by = root.selY, bw = root.selW, bh = root.selH;
                     var rad = Math.min(20, bw / 4, bh / 4);
@@ -578,7 +562,6 @@ PluginWindow {
                     ctx.restore();
                 }
 
-                // Subtle hover highlight on selectable Live Text words
                 if (!root.drawing && root.hoveredWordIdx >= 0 && root.hoveredWordIdx < root.words.length) {
                     var hw = root.words[root.hoveredWordIdx];
                     ctx.save();
@@ -587,10 +570,8 @@ PluginWindow {
                     ctx.restore();
                 }
 
-                // Live Text continuous per-line highlight strips + draggable teardrop handles
                 if (root.selectedWordIds.length > 0 && root.words.length > 0) {
                     ctx.save();
-                    // Merge consecutive selected words on the same visual row into one smooth bar
                     var segs = [];
                     for (var si = 0; si < root.selectedWordIds.length; si++) {
                         var sw = root.words[root.selectedWordIds[si]];
@@ -649,7 +630,6 @@ PluginWindow {
                     ctx.restore();
                 }
 
-                // Pure glowing white freehand stroke while circling (NO box during draw!)
                 if (root.strokePoints.length >= 2 && root.strokeOpacity > 0.01) {
                     var pts = root.strokePoints;
                     ctx.save();
@@ -749,7 +729,6 @@ PluginWindow {
                 var corner = root._cornerHit(mouse.x, mouse.y);
                 if (corner !== "") { root.draggingCorner = corner; return; }
 
-                // Dragging either blue teardrop selection handle adjusts selection seamlessly!
                 var hHit = root._handleHit(mouse.x, mouse.y);
                 if (hHit !== "" && root.selectedWordIds.length > 0) {
                     root.draggingTextHandle = hHit;
@@ -815,7 +794,7 @@ PluginWindow {
                         root.hasFrame = false;
                         root.frameOpacity = 0.0;
                         root.clearLiveTextSelection();
-                        if (mainObj) mainObj.clearSheet();
+                        if (mainObj) mainObj.cancelActiveAction();
                     }
                     if (movedEnough) {
                         var last = root.strokePoints[root.strokePoints.length - 1];
@@ -871,7 +850,7 @@ PluginWindow {
             }
         }
 
-        // Minimal top-left × button (no header label!)
+        // Top-left close button
         PluginIconButton {
             anchors.top: parent.top
             anchors.left: parent.left
@@ -880,17 +859,17 @@ PluginWindow {
             icon: "󰅖"
             size: plugin ? plugin.s(36) : 36
             iconFontSize: plugin ? plugin.s(16) : 16
-            accentColor: Qt.rgba(0.12, 0.12, 0.18, 0.70)
-            textColor: "#ffffff"
+            cornerRadius: size / 2
+            accentColor: themeObj ? themeObj.base : "#1e1e2e"
+            textColor: themeObj ? themeObj.text : "#cdd6f4"
             opacity: root.drawing ? 0.0 : 1.0
             z: 5
             Behavior on opacity { NumberAnimation { duration: 120 } }
             onClicked: if (mainObj) mainObj.closeOverlay(); else root.close()
         }
 
-        // Bottom Google-style floating search capsule (visible before result sheet opens)
+        // Bottom search bar & SDK round action buttons
         RowLayout {
-            visible: !root.showSheetHere
             anchors.bottom: parent.bottom
             anchors.bottomMargin: plugin ? plugin.s(34) : 34
             anchors.horizontalCenter: parent.horizontalCenter
@@ -899,104 +878,58 @@ PluginWindow {
             z: 5
             Behavior on opacity { NumberAnimation { duration: 130 } }
 
-            Rectangle {
-                width: Math.min(plugin ? plugin.s(460) : 460, root.width - (plugin ? plugin.s(110) : 110))
-                height: plugin ? plugin.s(48) : 48
-                radius: height / 2
-                color: themeObj ? Qt.rgba(themeObj.base.r, themeObj.base.g, themeObj.base.b, 0.94) : Qt.rgba(0.12, 0.12, 0.18, 0.94)
-
-                MouseArea { anchors.fill: parent; hoverEnabled: true }
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: plugin ? plugin.s(16) : 16
-                    anchors.rightMargin: plugin ? plugin.s(14) : 14
-                    spacing: plugin ? plugin.s(10) : 10
-
-                    PluginIcon { text: "󰋯"; font.pixelSize: plugin ? plugin.s(18) : 18; color: themeObj ? themeObj.blue : "#89b4fa" }
-
-                    TextInput {
-                        id: quickSearchField
-                        Layout.fillWidth: true
-                        font.family: themeObj ? themeObj.fontFamily : "sans-serif"
-                        font.pixelSize: plugin ? plugin.s(13) : 13
-                        color: themeObj ? themeObj.text : "#cdd6f4"
-                        selectionColor: themeObj ? themeObj.blue : "#89b4fa"
-                        clip: true
-
-                        onAccepted: {
-                            if (mainObj && text.trim() !== "") {
-                                mainObj.searchWebTextFloating(text.trim());
-                                mainObj.closeOverlay();
-                            }
-                        }
-
-                        PluginText {
-                            anchors.fill: parent
-                            verticalAlignment: Text.AlignVCenter
-                            visible: quickSearchField.text === ""
-                            text: plugin ? plugin.t("overlay.capsuleHint", "Circle to search or double-click text...") : "Circle to search or double-click text..."
-                            textFormat: Text.PlainText
-                            font.pixelSize: plugin ? plugin.s(13) : 13
-                            color: themeObj ? themeObj.subtext0 : "#a6adc8"
-                            elide: Text.ElideRight
-                        }
+            PluginInput {
+                id: quickSearchField
+                implicitWidth: Math.min(plugin ? plugin.s(460) : 460, root.width - (plugin ? plugin.s(140) : 140))
+                implicitHeight: plugin ? plugin.s(44) : 44
+                cornerRadius: implicitHeight / 2
+                fontPixelSize: plugin ? plugin.s(13) : 13
+                baseColor: themeObj ? themeObj.base : "#1e1e2e"
+                textColor: themeObj ? themeObj.text : "#cdd6f4"
+                subTextColor: themeObj ? themeObj.subtext1 : "#bac2de"
+                placeholderText: plugin ? plugin.t("overlay.capsuleHint", "Circle to search or double-click text...") : "Circle to search or double-click text..."
+                onAccepted: {
+                    if (mainObj && text.trim() !== "") {
+                        mainObj.searchWebTextFloating(text.trim(), -1, root.screenName);
+                        mainObj.closeOverlay();
                     }
-
-                    PluginIcon { text: "󰍉"; font.pixelSize: plugin ? plugin.s(16) : 16; color: themeObj ? themeObj.subtext0 : "#a6adc8" }
                 }
             }
 
-            // Round OCR-circle toggle button beside search capsule
-            Rectangle {
-                width: plugin ? plugin.s(48) : 48
-                height: plugin ? plugin.s(48) : 48
-                radius: height / 2
-                color: root.circleMode === "ocr"
+            PluginIconButton {
+                icon: "󰊄"
+                size: plugin ? plugin.s(44) : 44
+                iconFontSize: plugin ? plugin.s(18) : 18
+                cornerRadius: size / 2
+                accentColor: root.circleMode === "ocr"
                     ? (themeObj ? themeObj.surface1 : "#45475a")
-                    : (themeObj ? Qt.rgba(themeObj.base.r, themeObj.base.g, themeObj.base.b, 0.94) : Qt.rgba(0.12, 0.12, 0.18, 0.94))
-
-                PluginIcon {
-                    anchors.centerIn: parent
-                    text: "󰊄"
-                    font.pixelSize: plugin ? plugin.s(18) : 18
-                    color: root.circleMode === "ocr"
-                        ? (themeObj ? themeObj.blue : "#89b4fa")
-                        : (themeObj ? themeObj.text : "#cdd6f4")
-                }
-
-                MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        root.circleMode = (root.circleMode === "ocr") ? "visual" : "ocr";
-                        root.showToast(root.circleMode === "ocr"
-                            ? (plugin ? plugin.t("overlay.modeOcr", "Text OCR") : "Text OCR")
-                            : "Google Lens");
-                    }
+                    : (themeObj ? themeObj.base : "#1e1e2e")
+                textColor: root.circleMode === "ocr"
+                    ? (themeObj ? themeObj.blue : "#89b4fa")
+                    : (themeObj ? themeObj.text : "#cdd6f4")
+                onClicked: {
+                    root.circleMode = (root.circleMode === "ocr") ? "visual" : "ocr";
+                    root.showToast(root.circleMode === "ocr"
+                        ? (plugin ? plugin.t("overlay.modeOcr", "Text OCR") : "Text OCR")
+                        : (plugin ? plugin.t("overlay.modeVisual", "Google Lens") : "Google Lens"));
                 }
             }
 
-            Rectangle {
-                width: plugin ? plugin.s(48) : 48
-                height: plugin ? plugin.s(48) : 48
-                radius: height / 2
-                color: themeObj ? Qt.rgba(themeObj.base.r, themeObj.base.g, themeObj.base.b, 0.94) : Qt.rgba(0.12, 0.12, 0.18, 0.94)
-
-                PluginIcon { anchors.centerIn: parent; text: "󰗊"; font.pixelSize: plugin ? plugin.s(19) : 19; color: themeObj ? themeObj.text : "#cdd6f4" }
-
-                MouseArea {
-                    anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        if (mainObj && mainObj.availableLangs && mainObj.availableLangs.length > 1) root._cycleOcrLang();
-                        else root.showToast("OCR: " + Helpers.langLabel(mainObj ? mainObj.ocrLang : "eng"));
-                    }
+            PluginIconButton {
+                icon: "󰗊"
+                size: plugin ? plugin.s(44) : 44
+                iconFontSize: plugin ? plugin.s(18) : 18
+                cornerRadius: size / 2
+                accentColor: themeObj ? themeObj.base : "#1e1e2e"
+                textColor: themeObj ? themeObj.text : "#cdd6f4"
+                onClicked: {
+                    if (mainObj && mainObj.availableLangs && mainObj.availableLangs.length > 1) root._cycleOcrLang();
+                    else root.showToast("OCR: " + Helpers.langLabel(mainObj ? mainObj.ocrLang : "eng"));
                 }
             }
         }
 
-        // Floating Live Text action pill right above double-clicked / highlighted words
+        // Floating Live Text action pill right above highlighted words
         PluginCard {
             visible: root.selectedLiveText !== "" && !root.drawing && !root.hasFrame
             baseColor: themeObj ? themeObj.base : "#1e1e2e"
@@ -1041,7 +974,7 @@ PluginWindow {
             }
         }
 
-        // Compact loading pill right below the circled frame while opening floating Google Lens (~1s)
+        // Compact loading pill right below the circled frame
         Rectangle {
             visible: root.isWorking && root.hasFrame
             z: 6
@@ -1069,7 +1002,7 @@ PluginWindow {
                 PluginText {
                     text: root.circleMode === "ocr"
                         ? (plugin ? plugin.t("status.readingText", "Reading text...") : "Reading text...")
-                        : (plugin ? plugin.t("status.openingLens", "Searching with Google Lens...") : "Searching with Google Lens...")
+                        : (plugin ? plugin.t("status.openingLens", "Opening visual search...") : "Opening visual search...")
                     textFormat: Text.PlainText
                     font.pixelSize: plugin ? plugin.s(12) : 12
                     font.bold: true
@@ -1085,7 +1018,7 @@ PluginWindow {
             }
         }
 
-        // Compact QR result pill right below the frame when a QR code is decoded
+        // Compact QR result pill right below the frame when a QR code is decoded locally
         PluginCard {
             visible: root.qrResult !== "" && !root.isWorking && root.hasFrame
             z: 7
@@ -1135,516 +1068,12 @@ PluginWindow {
             }
         }
 
-        // Integrated Android-style Result Sheet (stays seamlessly inside the overlay on the desktop!)
-        Rectangle {
-            id: resultSheet
-            visible: root.showSheetHere
-            z: 6
-            radius: plugin ? plugin.s(22) : 22
-            color: themeObj ? themeObj.base : "#1e1e2e"
-
-            width: root.dockBottom
-                ? Math.min(plugin ? plugin.s(660) : 660, root.width - (plugin ? plugin.s(60) : 60))
-                : Math.min(plugin ? plugin.s(440) : 440, root.width * 0.42)
-            height: root.dockBottom
-                ? Math.min(plugin ? plugin.s(430) : 430, root.height * 0.46)
-                : Math.min(root.height - (plugin ? plugin.s(110) : 110), plugin ? plugin.s(650) : 650)
-
-            x: root.dockBottom
-                ? (root.width - width) * 0.5
-                : (root.dockLeft ? (plugin ? plugin.s(26) : 26) : (root.width - width - (plugin ? plugin.s(26) : 26)))
-            y: root.dockBottom
-                ? (root.height - height - (plugin ? plugin.s(20) : 20))
-                : Math.max(plugin ? plugin.s(74) : 74, (root.height - height) * 0.5)
-
-            MouseArea { anchors.fill: parent; hoverEnabled: true }
-
-            ColumnLayout {
-                anchors.fill: parent
-                anchors.leftMargin: plugin ? plugin.s(16) : 16
-                anchors.rightMargin: plugin ? plugin.s(16) : 16
-                anchors.topMargin: plugin ? plugin.s(10) : 10
-                anchors.bottomMargin: plugin ? plugin.s(14) : 14
-                spacing: plugin ? plugin.s(10) : 10
-
-                // Android sheet handle pill
-                Rectangle {
-                    Layout.alignment: Qt.AlignHCenter
-                    width: plugin ? plugin.s(38) : 38
-                    height: plugin ? plugin.s(4) : 4
-                    radius: 2
-                    color: themeObj ? themeObj.surface2 : "#585b70"
-                }
-
-                // Search capsule with cropped thumbnail + "Дополните запрос" + loading bar
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: plugin ? plugin.s(46) : 46
-                    radius: height / 2
-                    color: themeObj ? themeObj.surface0 : "#313244"
-                    clip: true
-
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: plugin ? plugin.s(14) : 14
-                        anchors.rightMargin: plugin ? plugin.s(8) : 8
-                        spacing: plugin ? plugin.s(10) : 10
-
-                        PluginIcon { text: "󰋯"; font.pixelSize: plugin ? plugin.s(17) : 17; color: themeObj ? themeObj.blue : "#89b4fa" }
-
-                        Rectangle {
-                            visible: !!(mainObj && mainObj.sheetCropPath !== "")
-                            width: plugin ? plugin.s(34) : 34
-                            height: plugin ? plugin.s(34) : 34
-                            radius: plugin ? plugin.s(9) : 9
-                            color: themeObj ? themeObj.surface1 : "#45475a"
-                            clip: true
-
-                            Image {
-                                anchors.fill: parent
-                                source: (mainObj && mainObj.sheetCropPath !== "")
-                                    ? ("file://" + mainObj.sheetCropPath + "?v=" + mainObj.sheetCropSeq)
-                                    : ""
-                                cache: false
-                                fillMode: Image.PreserveAspectCrop
-                                smooth: true
-                            }
-                        }
-
-                        TextInput {
-                            id: sheetSearchInput
-                            Layout.fillWidth: true
-                            text: mainObj ? mainObj.sheetQuery : ""
-                            font.family: themeObj ? themeObj.fontFamily : "sans-serif"
-                            font.pixelSize: plugin ? plugin.s(13) : 13
-                            color: themeObj ? themeObj.text : "#cdd6f4"
-                            selectionColor: themeObj ? themeObj.blue : "#89b4fa"
-                            clip: true
-
-                            onAccepted: {
-                                if (mainObj && text.trim() !== "") {
-                                    mainObj.searchTextInSheet(root.screenName, text.trim());
-                                }
-                            }
-
-                            PluginText {
-                                anchors.fill: parent
-                                verticalAlignment: Text.AlignVCenter
-                                visible: sheetSearchInput.text === ""
-                                text: plugin ? plugin.t("sheet.addSearch", "Add to your search") : "Add to your search"
-                                textFormat: Text.PlainText
-                                font.pixelSize: plugin ? plugin.s(13) : 13
-                                color: themeObj ? themeObj.subtext0 : "#a6adc8"
-                                elide: Text.ElideRight
-                            }
-                        }
-
-                        PluginIconButton {
-                            icon: "󰅖"
-                            size: plugin ? plugin.s(28) : 28
-                            iconFontSize: plugin ? plugin.s(13) : 13
-                            accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                            textColor: themeObj ? themeObj.subtext0 : "#a6adc8"
-                            onClicked: root.resetSelection()
-                        }
-                    }
-
-                    Rectangle {
-                        visible: !!(mainObj && (mainObj.sheetLoading || mainObj.handoffLoading))
-                        anchors.bottom: parent.bottom
-                        height: 2.5
-                        width: parent.width * 0.36
-                        x: (parent.width - width) * root.loadSweep
-                        radius: 2
-                        color: themeObj ? themeObj.blue : "#89b4fa"
-                    }
-                }
-
-                // Compact optional browser handoff pills (ONLY opens browser if clicked!)
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: plugin ? plugin.s(6) : 6
-
-                    PluginButton {
-                        Layout.fillWidth: true
-                        enabled: !(mainObj && mainObj.handoffLoading)
-                        icon: "󰋯"
-                        text: "Google Lens"
-                        accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                        onClicked: if (mainObj) mainObj.openVisualHandoff("lens")
-                    }
-
-                    PluginButton {
-                        Layout.fillWidth: true
-                        enabled: !(mainObj && mainObj.handoffLoading)
-                        icon: "󰍉"
-                        text: "Yandex"
-                        accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                        onClicked: if (mainObj) mainObj.openVisualHandoff("yandex")
-                    }
-
-                    PluginButton {
-                        Layout.fillWidth: true
-                        enabled: !(mainObj && mainObj.handoffLoading)
-                        icon: "󰖟"
-                        text: "Bing"
-                        accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                        onClicked: if (mainObj) mainObj.openVisualHandoff("bing")
-                    }
-
-                    PluginIconButton {
-                        visible: !!(mainObj && mainObj.sheetCropPath !== "")
-                        icon: "󰆏"
-                        size: plugin ? plugin.s(32) : 32
-                        iconFontSize: plugin ? plugin.s(14) : 14
-                        accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                        textColor: themeObj ? themeObj.text : "#cdd6f4"
-                        onClicked: {
-                            if (mainObj) {
-                                mainObj.copyCroppedImage();
-                                root.showToast(plugin ? plugin.t("sheet.imageCopied", "Image copied") : "Image copied");
-                            }
-                        }
-                    }
-                }
-
-                // Scrollable results area
-                Flickable {
-                    id: sheetFlick
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    clip: true
-                    contentWidth: width
-                    contentHeight: sheetContentCol.implicitHeight
-                    boundsBehavior: Flickable.StopAtBounds
-
-                    ColumnLayout {
-                        id: sheetContentCol
-                        width: sheetFlick.width
-                        spacing: plugin ? plugin.s(10) : 10
-
-                        // Shimmer placeholders (~1.5s)
-                        GridLayout {
-                            visible: !!(mainObj && mainObj.sheetLoading)
-                            Layout.fillWidth: true
-                            columns: root.dockBottom ? 3 : 2
-                            columnSpacing: plugin ? plugin.s(8) : 8
-                            rowSpacing: plugin ? plugin.s(8) : 8
-
-                            Repeater {
-                                model: root.dockBottom ? 3 : 4
-                                delegate: Rectangle {
-                                    Layout.fillWidth: true
-                                    height: plugin ? plugin.s(128) : 128
-                                    radius: root.radiusVal
-                                    color: themeObj ? themeObj.surface0 : "#313244"
-                                    SequentialAnimation on opacity {
-                                        loops: Animation.Infinite
-                                        running: !!(mainObj && mainObj.sheetLoading)
-                                        NumberAnimation { from: 0.4; to: 0.85; duration: 550 }
-                                        NumberAnimation { from: 0.85; to: 0.4; duration: 550 }
-                                    }
-                                }
-                            }
-                        }
-
-                        // QR code detected card
-                        Rectangle {
-                            visible: !!(mainObj && !mainObj.sheetLoading && mainObj.sheetQrText !== "")
-                            Layout.fillWidth: true
-                            implicitHeight: qrRow.implicitHeight + (plugin ? plugin.s(18) : 18)
-                            radius: root.radiusVal
-                            color: themeObj ? themeObj.surface0 : "#313244"
-
-                            RowLayout {
-                                id: qrRow
-                                anchors.fill: parent
-                                anchors.margins: plugin ? plugin.s(9) : 9
-                                spacing: plugin ? plugin.s(8) : 8
-
-                                PluginIcon { text: "󰐲"; font.pixelSize: plugin ? plugin.s(15) : 15; color: themeObj ? themeObj.green : "#a6e3a1" }
-                                PluginText {
-                                    Layout.fillWidth: true
-                                    text: mainObj ? mainObj.sheetQrText : ""
-                                    textFormat: Text.PlainText
-                                    font.pixelSize: plugin ? plugin.s(12) : 12
-                                    font.bold: true
-                                    elide: Text.ElideMiddle
-                                }
-                                PluginButton {
-                                    icon: "󰆏"
-                                    text: plugin ? plugin.t("action.copy", "Copy") : "Copy"
-                                    accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                                    onClicked: {
-                                        if (mainObj) {
-                                            mainObj.copyText(mainObj.sheetQrText);
-                                            root.showToast(plugin ? plugin.t("popup.copied", "Copied!") : "Copied!");
-                                        }
-                                    }
-                                }
-                                PluginButton {
-                                    visible: !!(mainObj && Helpers.isHttpUrl(mainObj.sheetQrText))
-                                    icon: "󰏌"
-                                    text: plugin ? plugin.t("action.openLink", "Open") : "Open"
-                                    accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                                    onClicked: if (mainObj) mainObj.openExternalUrl(mainObj.sheetQrText)
-                                }
-                            }
-                        }
-
-                        // Best match / character banner
-                        Rectangle {
-                            visible: !!(mainObj && !mainObj.sheetLoading && mainObj.sheetBestGuess !== "")
-                            Layout.fillWidth: true
-                            implicitHeight: bestRow.implicitHeight + (plugin ? plugin.s(14) : 14)
-                            radius: root.radiusVal
-                            color: themeObj ? themeObj.surface0 : "#313244"
-
-                            RowLayout {
-                                id: bestRow
-                                anchors.fill: parent
-                                anchors.leftMargin: plugin ? plugin.s(10) : 10
-                                anchors.rightMargin: plugin ? plugin.s(10) : 10
-                                spacing: plugin ? plugin.s(8) : 8
-
-                                PluginIcon { text: "󰋯"; font.pixelSize: plugin ? plugin.s(15) : 15; color: themeObj ? themeObj.mauve : "#cba6f7" }
-                                PluginText {
-                                    Layout.fillWidth: true
-                                    text: mainObj ? mainObj.sheetBestGuess : ""
-                                    textFormat: Text.PlainText
-                                    font.pixelSize: plugin ? plugin.s(13) : 13
-                                    font.bold: true
-                                    elide: Text.ElideRight
-                                }
-                            }
-                        }
-
-                        // Visual matches grid (SauceNAO anime/art + trace.moe + Bing thumbnails)
-                        GridLayout {
-                            visible: !!(mainObj && !mainObj.sheetLoading && mainObj.sheetVisualMatches.length > 0)
-                            Layout.fillWidth: true
-                            columns: root.dockBottom ? 3 : 2
-                            columnSpacing: plugin ? plugin.s(8) : 8
-                            rowSpacing: plugin ? plugin.s(8) : 8
-
-                            Repeater {
-                                model: mainObj ? mainObj.sheetVisualMatches : []
-
-                                delegate: Rectangle {
-                                    required property var modelData
-                                    Layout.fillWidth: true
-                                    implicitHeight: plugin ? plugin.s(154) : 154
-                                    radius: root.radiusVal
-                                    color: themeObj ? themeObj.surface0 : "#313244"
-                                    clip: true
-
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: if (mainObj) mainObj.openExternalUrl(modelData.url)
-                                    }
-
-                                    ColumnLayout {
-                                        anchors.fill: parent
-                                        spacing: 0
-
-                                        Image {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: plugin ? plugin.s(100) : 100
-                                            source: modelData.thumb || ""
-                                            fillMode: Image.PreserveAspectCrop
-                                            asynchronous: true
-                                            smooth: true
-                                        }
-
-                                        ColumnLayout {
-                                            Layout.fillWidth: true
-                                            Layout.fillHeight: true
-                                            Layout.margins: plugin ? plugin.s(7) : 7
-                                            spacing: 2
-
-                                            PluginText {
-                                                Layout.fillWidth: true
-                                                text: modelData.domain || ""
-                                                textFormat: Text.PlainText
-                                                font.pixelSize: plugin ? plugin.s(10) : 10
-                                                color: themeObj ? themeObj.subtext0 : "#a6adc8"
-                                                elide: Text.ElideRight
-                                            }
-
-                                            PluginText {
-                                                Layout.fillWidth: true
-                                                text: modelData.title || ""
-                                                textFormat: Text.PlainText
-                                                font.pixelSize: plugin ? plugin.s(11) : 11
-                                                font.bold: true
-                                                elide: Text.ElideRight
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Selectable recognized text card
-                        Rectangle {
-                            visible: !!(mainObj && !mainObj.sheetLoading && mainObj.sheetOcrText !== "")
-                            Layout.fillWidth: true
-                            implicitHeight: ocrCol.implicitHeight + (plugin ? plugin.s(18) : 18)
-                            radius: root.radiusVal
-                            color: themeObj ? themeObj.surface0 : "#313244"
-
-                            ColumnLayout {
-                                id: ocrCol
-                                anchors.fill: parent
-                                anchors.margins: plugin ? plugin.s(10) : 10
-                                spacing: plugin ? plugin.s(6) : 6
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: plugin ? plugin.s(6) : 6
-                                    PluginIcon { text: "󰊄"; font.pixelSize: plugin ? plugin.s(14) : 14; color: themeObj ? themeObj.blue : "#89b4fa" }
-                                    PluginText {
-                                        Layout.fillWidth: true
-                                        text: plugin ? plugin.t("sheet.textFound", "Recognized text") : "Recognized text"
-                                        textFormat: Text.PlainText
-                                        font.pixelSize: plugin ? plugin.s(11) : 11
-                                        font.bold: true
-                                        color: themeObj ? themeObj.subtext0 : "#a6adc8"
-                                    }
-                                    PluginIconButton {
-                                        icon: "󰍉"
-                                        size: plugin ? plugin.s(26) : 26
-                                        iconFontSize: plugin ? plugin.s(13) : 13
-                                        accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                                        textColor: themeObj ? themeObj.teal : "#94e2d5"
-                                        onClicked: if (mainObj) mainObj.searchTextInSheet(root.screenName, mainObj.sheetOcrText)
-                                    }
-                                    PluginIconButton {
-                                        icon: "󰆏"
-                                        size: plugin ? plugin.s(26) : 26
-                                        iconFontSize: plugin ? plugin.s(13) : 13
-                                        accentColor: themeObj ? themeObj.surface1 : "#45475a"
-                                        textColor: themeObj ? themeObj.text : "#cdd6f4"
-                                        onClicked: {
-                                            if (mainObj) {
-                                                mainObj.recordLiveTextCopy(mainObj.sheetOcrText);
-                                                root.showToast(plugin ? plugin.t("popup.copied", "Copied!") : "Copied!");
-                                            }
-                                        }
-                                    }
-                                }
-
-                                TextEdit {
-                                    id: ocrEdit
-                                    Layout.fillWidth: true
-                                    text: mainObj ? mainObj.sheetOcrText : ""
-                                    textFormat: TextEdit.PlainText
-                                    readOnly: true
-                                    selectByMouse: true
-                                    wrapMode: TextEdit.Wrap
-                                    font.family: themeObj ? themeObj.fontFamily : "sans-serif"
-                                    font.pixelSize: plugin ? plugin.s(12) : 12
-                                    color: themeObj ? themeObj.text : "#cdd6f4"
-                                    selectionColor: themeObj ? themeObj.blue : "#89b4fa"
-                                    selectedTextColor: themeObj ? themeObj.base : "#1e1e2e"
-                                }
-                            }
-                        }
-
-                        // Web results list
-                        Repeater {
-                            model: (mainObj && !mainObj.sheetLoading) ? mainObj.sheetWebResults : []
-
-                            delegate: Rectangle {
-                                required property var modelData
-                                Layout.fillWidth: true
-                                implicitHeight: wrCol.implicitHeight + (plugin ? plugin.s(16) : 16)
-                                radius: root.radiusVal
-                                color: themeObj ? themeObj.surface0 : "#313244"
-
-                                MouseArea {
-                                    anchors.fill: parent
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: if (mainObj) mainObj.openExternalUrl(modelData.url)
-                                }
-
-                                ColumnLayout {
-                                    id: wrCol
-                                    anchors.fill: parent
-                                    anchors.margins: plugin ? plugin.s(9) : 9
-                                    spacing: 2
-
-                                    PluginText {
-                                        Layout.fillWidth: true
-                                        text: modelData.domain || ""
-                                        textFormat: Text.PlainText
-                                        font.pixelSize: plugin ? plugin.s(10) : 10
-                                        color: themeObj ? themeObj.blue : "#89b4fa"
-                                        elide: Text.ElideRight
-                                    }
-
-                                    PluginText {
-                                        Layout.fillWidth: true
-                                        text: modelData.title || ""
-                                        textFormat: Text.PlainText
-                                        font.pixelSize: plugin ? plugin.s(12) : 12
-                                        font.bold: true
-                                        wrapMode: Text.WordWrap
-                                        maximumLineCount: 2
-                                        elide: Text.ElideRight
-                                    }
-
-                                    PluginText {
-                                        visible: !!(modelData.snippet && modelData.snippet !== "")
-                                        Layout.fillWidth: true
-                                        text: modelData.snippet || ""
-                                        textFormat: Text.PlainText
-                                        font.pixelSize: plugin ? plugin.s(11) : 11
-                                        color: themeObj ? themeObj.subtext0 : "#a6adc8"
-                                        wrapMode: Text.WordWrap
-                                        maximumLineCount: 2
-                                        elide: Text.ElideRight
-                                    }
-                                }
-                            }
-                        }
-
-                        // Fallback notice
-                        Rectangle {
-                            visible: !!(mainObj && !mainObj.sheetLoading
-                                && mainObj.sheetOcrText === "" && mainObj.sheetQrText === ""
-                                && mainObj.sheetVisualMatches.length === 0 && mainObj.sheetWebResults.length === 0)
-                            Layout.fillWidth: true
-                            implicitHeight: emptyNotice.implicitHeight + (plugin ? plugin.s(20) : 20)
-                            radius: root.radiusVal
-                            color: themeObj ? themeObj.surface0 : "#313244"
-
-                            PluginText {
-                                id: emptyNotice
-                                anchors.fill: parent
-                                anchors.margins: plugin ? plugin.s(10) : 10
-                                horizontalAlignment: Text.AlignHCenter
-                                wrapMode: Text.WordWrap
-                                text: mainObj && mainObj.sheetError !== ""
-                                    ? mainObj.sheetError
-                                    : (plugin ? plugin.t("sheet.noMatches", "Tap Google Lens, Yandex, or Bing above to view full visual results.") : "Tap Google Lens, Yandex, or Bing above to view full visual results.")
-                                textFormat: Text.PlainText
-                                font.pixelSize: plugin ? plugin.s(11) : 11
-                                color: themeObj ? themeObj.subtext0 : "#a6adc8"
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Toast pill ("Copied!")
+        // Toast pill
         PluginCard {
             visible: root.toastMessage !== ""
             z: 9
             anchors.bottom: parent.bottom
-            anchors.bottomMargin: root.showSheetHere ? (plugin ? plugin.s(16) : 16) : (plugin ? plugin.s(96) : 96)
+            anchors.bottomMargin: plugin ? plugin.s(96) : 96
             anchors.horizontalCenter: parent.horizontalCenter
             baseColor: themeObj ? themeObj.base : "#1e1e2e"
             implicitWidth: toastRow.implicitWidth + (plugin ? plugin.s(22) : 22)
