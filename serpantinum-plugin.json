@@ -1,0 +1,139 @@
+{
+  "schema": 1,
+  "id": "eclipsefatima.screen-lens",
+  "name": "@name",
+  "version": "1.0.0",
+  "description": "@description",
+  "authors": [
+    "eclipsefatima"
+  ],
+  "license": "MIT",
+  "api": 1,
+  "icon": "󰋯",
+  "i18n": "i18n",
+  "main": "Main.qml",
+  "permissions": [
+    "exec",
+    "clipboard",
+    "network"
+  ],
+  "contributes": {
+    "barModules": [
+      {
+        "id": "lens",
+        "name": "@name",
+        "icon": "󰋯",
+        "face": "BarLens.qml"
+      }
+    ],
+    "popups": [
+      {
+        "id": "lens",
+        "file": "LensPopup.qml",
+        "width": 384,
+        "height": 500,
+        "anchor": "bar"
+      }
+    ],
+    "windows": [
+      {
+        "id": "overlay",
+        "file": "OverlayWindow.qml",
+        "autostart": false,
+        "perScreen": true
+      }
+    ],
+    "menuItems": [
+      {
+        "id": "circle-search",
+        "name": "@menu.circleSearch",
+        "icon": "󰋯",
+        "action": {
+          "ipc": "circleSearch",
+          "args": ["visual"]
+        }
+      },
+      {
+        "id": "grab-text",
+        "name": "@menu.grabText",
+        "icon": "󰊄",
+        "action": {
+          "ipc": "ocr"
+        }
+      },
+      {
+        "id": "scan-qr",
+        "name": "@menu.scanQr",
+        "icon": "󰐲",
+        "action": {
+          "ipc": "qr"
+        }
+      }
+    ],
+    "settings": [
+      {
+        "key": "selectionMode",
+        "type": "select",
+        "label": "@settings.selectionMode",
+        "description": "@settings.selectionModeDesc",
+        "default": "circle",
+        "options": [
+          { "value": "circle", "label": "@settings.modeCircle" },
+          { "value": "slurp", "label": "@settings.modeSlurp" }
+        ]
+      },
+      {
+        "key": "ocrLang",
+        "type": "text",
+        "label": "@settings.ocrLang",
+        "description": "@settings.ocrLangDesc",
+        "default": "eng+rus"
+      },
+      {
+        "key": "visualEngine",
+        "type": "select",
+        "label": "@settings.visualEngine",
+        "description": "@settings.visualEngineDesc",
+        "default": "lens",
+        "options": [
+          { "value": "lens", "label": "Google Lens" },
+          { "value": "yandex", "label": "Yandex Images" },
+          { "value": "bing", "label": "Bing Visual Search" }
+        ]
+      },
+      {
+        "key": "visualUpload",
+        "type": "switch",
+        "label": "@settings.visualUpload",
+        "description": "@settings.visualUploadDesc",
+        "default": true
+      },
+      {
+        "key": "textSearchEngine",
+        "type": "select",
+        "label": "@settings.textSearchEngine",
+        "description": "@settings.textSearchEngineDesc",
+        "default": "google",
+        "options": [
+          { "value": "google", "label": "Google" },
+          { "value": "duckduckgo", "label": "DuckDuckGo" },
+          { "value": "yandex", "label": "Yandex" }
+        ]
+      },
+      {
+        "key": "autoOpenQr",
+        "type": "switch",
+        "label": "@settings.autoOpenQr",
+        "description": "@settings.autoOpenQrDesc",
+        "default": false
+      },
+      {
+        "key": "notifyResults",
+        "type": "switch",
+        "label": "@settings.notifyResults",
+        "description": "@settings.notifyResultsDesc",
+        "default": true
+      }
+    ]
+  }
+}
