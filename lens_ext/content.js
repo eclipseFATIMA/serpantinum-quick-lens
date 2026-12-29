@@ -30,7 +30,7 @@
       : "");
   (document.head || document.documentElement).appendChild(style);
 
-  // Inject a spacious 44px top drag bar so the floating Lens window is easy to grab & close on every WM
+  // Everything below runs only in the top-level document
   if (window !== window.top) return;
 
   let cachedDragMode = "native";
@@ -71,6 +71,7 @@
     );
 
     const title = document.createElement("span");
+    title.id = "ql-drag-title";
     title.textContent = "Quick Lens";
     title.setAttribute(
       "style",
@@ -231,6 +232,227 @@
     host.appendChild(bar);
   }
 
+  // --- Automatic local image insertion (no third-party upload, no manual Ctrl+V) ---
+  function isResultsUrl() {
+    const href = location.href;
+    const host = location.hostname.toLowerCase();
+    const path = location.pathname.toLowerCase();
+    const qs = location.search.toLowerCase();
+    if (host.includes("google.")) {
+      if (path.startsWith("/search") || qs.includes("vsrid=") || qs.includes("lns_surface=") || path.startsWith("/uploadbyurl")) {
+        return true;
+      }
+    }
+    if (host.includes("yandex.")) {
+      if (path.includes("/search") || qs.includes("rpt=imageview") || qs.includes("cbir_id=")) {
+        return true;
+      }
+    }
+    if (host.includes("bing.com")) {
+      if (qs.includes("detailv2") || qs.includes("iss=sbi")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isUploadLandingUrl() {
+    if (isResultsUrl()) return false;
+    const host = location.hostname.toLowerCase();
+    const path = location.pathname.toLowerCase();
+    if (host === "lens.google.com") return true;
+    if (host.includes("google.")) return path === "/" || path === "/imghp" || location.search.includes("olud");
+    if (host.includes("yandex.")) return path.startsWith("/images");
+    if (host.includes("bing.com")) return path.startsWith("/visualsearch") || path.startsWith("/images");
+    return false;
+  }
+
+  function base64ToFile(base64, mime) {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const ext = mime && mime.includes("png") ? "png" : "jpg";
+    return new File([bytes], "capture." + ext, { type: mime || "image/jpeg" });
+  }
+
+  function findFileInputs(rootNode) {
+    const found = [];
+    const seen = new Set();
+    function walk(node) {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      if (node.querySelectorAll) {
+        const inputs = node.querySelectorAll('input[type="file"]');
+        for (const inp of inputs) found.push(inp);
+        const all = node.querySelectorAll("*");
+        for (const el of all) {
+          if (el.shadowRoot) walk(el.shadowRoot);
+        }
+      }
+    }
+    walk(rootNode || document);
+    return found;
+  }
+
+  function tryInjectViaFileInput(file) {
+    const inputs = findFileInputs(document);
+    if (!inputs.length) return false;
+    // Prefer image-accepting or known Lens/Yandex/Bing inputs
+    inputs.sort(function (a, b) {
+      const score = function (el) {
+        const name = (el.name || "").toLowerCase();
+        const id = (el.id || "").toLowerCase();
+        const acc = (el.accept || "").toLowerCase();
+        let s = 0;
+        if (name === "encoded_image" || name === "upfile" || id === "sb_fileinput") s += 10;
+        if (acc.includes("image")) s += 5;
+        return s;
+      };
+      return score(b) - score(a);
+    });
+    const target = inputs[0];
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      target.files = dt.files;
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+      target.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function tryInjectViaPaste(file) {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const ev = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      const target = document.activeElement && document.activeElement !== document.body
+        ? document.activeElement
+        : document.body || document.documentElement;
+      if (target) target.dispatchEvent(ev);
+      document.dispatchEvent(
+        new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt })
+      );
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function tryInjectViaDrop(file) {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const candidates = [
+        document.querySelector('[role="dialog"]'),
+        document.querySelector('[data-drop-target]'),
+        document.querySelector('.cB9M7'),
+        document.body,
+      ].filter(Boolean);
+      const target = candidates[0];
+      if (!target) return false;
+      target.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      target.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function maybeOpenYandexCameraModal() {
+    if (!location.hostname.toLowerCase().includes("yandex.")) return false;
+    const btn =
+      document.querySelector('button[aria-label*="картинк" i]') ||
+      document.querySelector('button[aria-label*="изображен" i]') ||
+      document.querySelector('button[aria-label*="image" i]') ||
+      document.querySelector('.input__cbir-button button, button.input__cbir-button, .cbir-icon');
+    if (btn && typeof btn.click === "function") {
+      btn.click();
+      return true;
+    }
+    return false;
+  }
+
+  function startAutoInsert() {
+    if (isResultsUrl()) {
+      try {
+        chrome.runtime.sendMessage({ type: "clear_pending_image" });
+      } catch (e) {}
+      return;
+    }
+    if (!isUploadLandingUrl()) return;
+
+    try {
+      chrome.runtime.sendMessage({ type: "get_pending_image" }, function (res) {
+        if (!res || !res.ok || !res.base64) return;
+        const file = base64ToFile(res.base64, res.mime);
+        let done = false;
+        let yandexClicked = false;
+        let step = 0;
+
+        function markConsumed() {
+          if (done) return;
+          done = true;
+          try {
+            chrome.runtime.sendMessage({ type: "clear_pending_image" });
+          } catch (e) {}
+        }
+
+        window.addEventListener("beforeunload", markConsumed, { once: true });
+        window.addEventListener("pagehide", markConsumed, { once: true });
+
+        function runAttempt() {
+          if (done) return;
+          if (isResultsUrl()) {
+            markConsumed();
+            return;
+          }
+          step++;
+          if (step > 8) return;
+
+          // Strategy 1: direct <input type="file"> (works natively across isolated/main worlds)
+          const hasInput = tryInjectViaFileInput(file);
+
+          // For Yandex Images, click the camera icon if input[type=file] isn't mounted yet
+          if (!hasInput && !yandexClicked) {
+            yandexClicked = maybeOpenYandexCameraModal();
+          }
+
+          // Strategy 2 & 3 on subsequent attempts if page did not start uploading yet
+          if (step >= 2) {
+            tryInjectViaPaste(file);
+          }
+          if (step >= 3) {
+            tryInjectViaDrop(file);
+          }
+
+          // Wait long enough for an accepted upload to start navigating before retrying
+          setTimeout(runAttempt, hasInput ? 1100 : 400);
+        }
+
+        function kickOff() {
+          // Wait briefly after window.load so Google Wiz / Yandex / Bing JS controllers are hydrated
+          setTimeout(runAttempt, 350);
+        }
+
+        if (document.readyState === "complete") {
+          kickOff();
+        } else {
+          window.addEventListener("load", kickOff, { once: true });
+        }
+      });
+    } catch (err) {}
+  }
+
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", ensureDragBar, { once: true });
   } else {
@@ -238,4 +460,5 @@
   }
   setTimeout(ensureDragBar, 250);
   setTimeout(ensureDragBar, 1000);
+  startAutoInsert();
 })();
