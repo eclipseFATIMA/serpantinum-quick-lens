@@ -1,1 +1,26 @@
-{}
+{
+  "manifest_version": 3,
+  "name": "Quick Lens Helper",
+  "version": "1.1",
+  "description": "Adds a compact drag handle to move the Quick Lens popup freely, closes it on Escape, and locks overscroll.",
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://lens.google.com/*",
+        "https://www.google.com/*",
+        "https://www.bing.com/*",
+        "https://yandex.com/*",
+        "https://yandex.ru/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
