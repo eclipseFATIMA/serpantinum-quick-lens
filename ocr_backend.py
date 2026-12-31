@@ -9,6 +9,7 @@ Niri, Sway, and Umbriel.
 
 import argparse
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -588,6 +589,113 @@ def detect_compositor():
 def _is_lens_app_id(app_id):
     s = str(app_id or "").lower()
     return any(s.startswith(p) for p in LENS_APP_ID_PREFIXES)
+
+
+_BROWSER_APP_TOKENS = (
+    "firefox",
+    "librewolf",
+    "waterfox",
+    "floorp",
+    "zen-browser",
+    "zen_browser",
+    "zen",
+    "chromium",
+    "google-chrome",
+    "brave-browser",
+    "brave",
+    "vivaldi",
+    "microsoft-edge",
+    "opera",
+    "epiphany",
+    "falkon",
+    "qutebrowser",
+    "thorium",
+    "helium",
+    "mullvad-browser",
+    "yandex-browser",
+)
+
+
+def _is_browser_app_id(app_id):
+    s = str(app_id or "").strip().lower()
+    if not s or _is_lens_app_id(s):
+        return False
+    # Exact or token-boundary match so unrelated apps (e.g. "frozen") don't falsely match "zen"
+    for tok in _BROWSER_APP_TOKENS:
+        if s == tok:
+            return True
+        if tok == "zen":
+            if s in ("zen", "zen-alpha", "zen-twilight", "zen-beta", "app.zen_browser.zen"):
+                return True
+            continue
+        if tok in s:
+            return True
+    return False
+
+
+def _walk_sway_app_ids(node, out_list):
+    if not isinstance(node, dict):
+        return
+    app_id = node.get("app_id") or ((node.get("window_properties") or {}).get("class")) or ""
+    if app_id:
+        out_list.append(str(app_id))
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or []:
+            _walk_sway_app_ids(child, out_list)
+
+
+def wm_has_browser_window(wm):
+    """Return True if the user currently has a desktop browser window open (excluding Quick Lens)."""
+    app_ids = []
+    if wm == "mango":
+        data = _run_json(["mmsg", "get", "all-clients"])
+        for c in (data or {}).get("clients") or []:
+            if c.get("appid"):
+                app_ids.append(str(c["appid"]))
+    elif wm == "hyprland":
+        clients = _run_json(["hyprctl", "clients", "-j"])
+        for c in (clients or []) if isinstance(clients, list) else []:
+            cls = c.get("class") or c.get("initialClass") or ""
+            if cls:
+                app_ids.append(str(cls))
+    elif wm == "niri":
+        wins = _run_json(["niri", "msg", "-j", "windows"])
+        for w in (wins or []) if isinstance(wins, list) else []:
+            if w.get("app_id"):
+                app_ids.append(str(w["app_id"]))
+    elif wm == "sway":
+        tree = _run_json(["swaymsg", "-t", "get_tree", "-r"])
+        _walk_sway_app_ids(tree, app_ids)
+    elif wm == "umbriel":
+        wins = _run_json(["umbriel", "windows", "--json"])
+        for w in (wins or []) if isinstance(wins, list) else []:
+            if w.get("app_id"):
+                app_ids.append(str(w["app_id"]))
+
+    if app_ids:
+        return any(_is_browser_app_id(a) for a in app_ids)
+
+    # Fallback for unknown WMs: inspect /proc for running browser binaries (ignoring our lens-profile)
+    if wm == "unknown":
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                try:
+                    with open(f"/proc/{entry}/comm", "r", encoding="utf-8", errors="ignore") as f:
+                        comm = f.read().strip().lower()
+                    if not _is_browser_app_id(comm):
+                        continue
+                    with open(f"/proc/{entry}/cmdline", "rb") as f:
+                        cmdline = f.read().decode("utf-8", errors="ignore")
+                    if "lens-profile" in cmdline or "--type=" in cmdline:
+                        continue
+                    return True
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    return False
 
 
 def _run_json(cmd, timeout=2.0):
@@ -1182,12 +1290,22 @@ def cmd_lens_helper(args):
     return 0
 
 
-def open_floating_app_window(url, profile_dir="", sel_cx=-1.0, screen_name="", image_path=""):
+def open_floating_app_window(url, profile_dir="", sel_cx=-1.0, screen_name="", image_path="", prefer_tab=False):
     if not (url.startswith("http://") or url.startswith("https://")):
         return False, ""
+    wm = detect_compositor()
+
+    if prefer_tab and wm_has_browser_window(wm):
+        xdg = shutil.which("xdg-open")
+        if xdg:
+            try:
+                subprocess.Popen([xdg, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return True, "tab"
+            except Exception:
+                pass
+
     if profile_dir:
         os.makedirs(profile_dir, exist_ok=True)
-    wm = detect_compositor()
     ext_dir = _stage_runtime_extension(profile_dir)
 
     chromium_exe = None
@@ -1242,6 +1360,215 @@ def open_floating_app_window(url, profile_dir="", sel_cx=-1.0, screen_name="", i
     return False, ""
 
 
+def _read_image_dims(data):
+    """Return (w, h) from PNG or JPEG header bytes, or (0, 0)."""
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    if len(data) >= 12 and data[:2] == b"\xff\xd8":
+        i = 2
+        n = len(data)
+        while i + 9 < n:
+            if data[i] != 0xFF:
+                break
+            marker = data[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                return int(w), int(h)
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                i += 2
+                continue
+            seg_len = struct.unpack(">H", data[i + 2:i + 4])[0]
+            if seg_len < 2:
+                break
+            i += 2 + seg_len
+    return 0, 0
+
+
+def cmd_lens_tab_submit(args):
+    """One-shot 127.0.0.1 server that lets the user's real browser tab POST the
+    cropped image directly to Google Lens with the browser's own session cookies."""
+    if not args.image_path or not os.path.exists(args.image_path):
+        return 1
+    try:
+        with open(args.image_path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return 1
+    if not raw:
+        return 1
+
+    is_png = raw[:8] == b"\x89PNG\r\n\x1a\n"
+    mime = "image/png" if is_png else "image/jpeg"
+    fname = "image.png" if is_png else "image.jpg"
+    w, h = _read_image_dims(raw)
+    hl = "ru" if str(args.hl or "en").lower().startswith("ru") else "en"
+    action_url = f"https://lens.google.com/v3/upload?hl={hl}"
+    token = uuid.uuid4().hex
+    state = {"bytes": raw, "served": False}
+    lock = threading.Lock()
+
+    label = "Поиск в Google Lens…" if hl == "ru" else "Searching with Google Lens…"
+    dim_input = (
+        f'<input type="hidden" name="processed_image_dimensions" value="{w},{h}" />'
+        if (w > 0 and h > 0)
+        else ""
+    )
+    html_bytes = f"""<!DOCTYPE html>
+<html lang="{hl}">
+<head>
+<meta charset="utf-8" />
+<meta name="referrer" content="no-referrer" />
+<title>Quick Lens</title>
+<style>
+  html, body {{
+    margin: 0; height: 100%; background: #1e1e2e; color: #cdd6f4;
+    font-family: system-ui, -apple-system, sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .box {{ display: flex; align-items: center; gap: 12px; font-size: 15px; font-weight: 600; }}
+  .spin {{
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 2.5px solid rgba(137,180,250,0.28); border-top-color: #89b4fa;
+    animation: sp 0.75s linear infinite;
+  }}
+  @keyframes sp {{ to {{ transform: rotate(360deg); }} }}
+</style>
+</head>
+<body>
+  <div class="box"><div class="spin"></div><span>{label}</span></div>
+  <form id="qlForm" method="POST" enctype="multipart/form-data" action="{action_url}" style="display:none">
+    <input id="qlFile" type="file" name="encoded_image" />
+    {dim_input}
+  </form>
+  <script>
+  (async function() {{
+    try {{
+      const res = await fetch("/image?t={token}", {{ cache: "no-store" }});
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const blob = await res.blob();
+      const dt = new DataTransfer();
+      dt.items.add(new File([blob], "{fname}", {{ type: "{mime}" }}));
+      document.getElementById("qlFile").files = dt.files;
+      document.getElementById("qlForm").submit();
+    }} catch (e) {{
+      window.location.replace("https://lens.google.com/?hl={hl}");
+    }}
+  }})();
+  </script>
+</body>
+</html>
+""".encode("utf-8")
+
+    class TabSubmitHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def _valid_token(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            got = (qs.get("t") or [""])[0]
+            return hmac.compare_digest(got, token), parsed.path
+
+        def do_GET(self):
+            ok_tok, path = self._valid_token()
+            if not ok_tok:
+                self.send_response(403)
+                self.end_headers()
+                return
+            if path == "/go":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+            if path == "/image":
+                with lock:
+                    data = state["bytes"]
+                    state["bytes"] = None
+                    state["served"] = True
+                if not data:
+                    self.send_response(410)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), TabSubmitHandler)
+    port = server.server_address[1]
+    url = f"http://127.0.0.1:{port}/go?t={token}"
+
+    try:
+        sys.stdout.write(url + "\n")
+        sys.stdout.flush()
+        sys.stdout.close()
+    except Exception:
+        pass
+
+    def _watchdog():
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            with lock:
+                if state["served"]:
+                    time.sleep(1.5)
+                    break
+            time.sleep(0.2)
+        server.shutdown()
+
+    threading.Thread(target=_watchdog, daemon=True).start()
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        server.server_close()
+    return 0
+
+
+def open_google_lens_via_browser_tab(image_path, hl="en"):
+    """Launch a short-lived local submitter and open it in a new tab of the running browser."""
+    xdg = shutil.which("xdg-open")
+    if not xdg or not image_path or not os.path.exists(image_path):
+        return False, ""
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                os.path.abspath(__file__),
+                "lens-tab-submit",
+                "--image-path", image_path,
+                "--hl", str(hl or "en"),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        local_url = ""
+        if proc.stdout is not None:
+            local_url = proc.stdout.readline().strip()
+            proc.stdout.close()
+        if local_url.startswith("http://127.0.0.1:"):
+            subprocess.Popen(
+                [xdg, local_url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True, local_url
+    except Exception:
+        pass
+    return False, ""
+
+
 def _visual_search_url(engine, hl, img_url=""):
     if img_url:
         enc = urllib.parse.quote(img_url, safe="")
@@ -1283,15 +1610,45 @@ def cmd_lens_popup(args):
             })
             return 0
 
-        # Step 2: Only if zbarimg confirmed NO QR code, either upload (opt-in, 60-min expiry)
-        # or pass locally via loopback extension bridge (auto-insert with zero third-party hosting)
+        # Step 2: Only if zbarimg confirmed NO QR code, open visual search.
+        # When "Open in browser tab" is enabled and a browser is already open:
+        # - for Google Lens, POST directly to lens.google.com/v3/upload to get the exact results URL
+        #   so the browser tab opens straight onto the visual search results (zero Ctrl+V, zero third-party host!).
         hl = "ru" if str(args.hl).lower().startswith("ru") else "en"
-        img_url = upload_tmpfiles_60m(crop_jpg) if (args.allow_upload and has_zbar) else ""
+        wm = detect_compositor()
+        use_existing_tab = bool(args.prefer_tab) and wm_has_browser_window(wm)
         sel_cx = args.sel_cx if args.sel_cx >= 0.0 else (args.rx + args.rw * 0.5)
+
+        img_url = upload_tmpfiles_60m(crop_jpg) if (args.allow_upload and has_zbar) else ""
         if img_url:
             target_url = _visual_search_url(args.engine, hl, img_url)
-            open_floating_app_window(target_url, args.profile_dir, sel_cx=sel_cx, screen_name=args.screen)
+            open_floating_app_window(
+                target_url,
+                args.profile_dir,
+                sel_cx=sel_cx,
+                screen_name=args.screen,
+                prefer_tab=use_existing_tab,
+            )
             method = "upload"
+        elif use_existing_tab and args.engine == "lens":
+            ok_tab, _ = open_google_lens_via_browser_tab(crop_jpg, hl=hl)
+            if ok_tab:
+                target_url = _visual_search_url(args.engine, hl, "")
+                method = "direct_tab"
+            else:
+                copied = False
+                if args.allow_clipboard:
+                    crop_image(args.source, args.rx, args.ry, args.rw, args.rh, crop_png)
+                    copied = copy_image_to_clipboard(crop_png if os.path.exists(crop_png) else crop_jpg)
+                target_url = _visual_search_url(args.engine, hl, "")
+                open_floating_app_window(
+                    target_url,
+                    args.profile_dir,
+                    sel_cx=sel_cx,
+                    screen_name=args.screen,
+                    prefer_tab=True,
+                )
+                method = "clipboard" if copied else "browser"
         else:
             copied = False
             if args.allow_clipboard:
@@ -1304,6 +1661,7 @@ def cmd_lens_popup(args):
                 sel_cx=sel_cx,
                 screen_name=args.screen,
                 image_path=crop_jpg,
+                prefer_tab=use_existing_tab,
             )
             if browser_kind == "chromium":
                 method = "local_auto"
@@ -1351,8 +1709,8 @@ def cmd_ocr_crop(args):
         return 0
 
 
-def cmd_open_app(url, profile_dir="", sel_cx=-1.0, screen_name=""):
-    ok, _ = open_floating_app_window(url, profile_dir, sel_cx=sel_cx, screen_name=screen_name)
+def cmd_open_app(url, profile_dir="", sel_cx=-1.0, screen_name="", prefer_tab=False):
+    ok, _ = open_floating_app_window(url, profile_dir, sel_cx=sel_cx, screen_name=screen_name, prefer_tab=prefer_tab)
     out_json({"ok": ok})
     return 0 if ok else 1
 
@@ -1971,20 +2329,38 @@ def cmd_process_slurp(args):
             out_json({"ok": True, "kind": "qr", "text": qval})
             return 0
         hl = "ru" if str(args.hl).lower().startswith("ru") else "en"
+        wm = detect_compositor()
+        use_existing_tab = bool(args.prefer_tab) and wm_has_browser_window(wm)
         img_url = upload_tmpfiles_60m(crop_png) if (args.allow_upload and has_zbar) else ""
         if img_url:
             target_url = _visual_search_url(args.engine, hl, img_url)
             opened = False
             if args.profile_dir:
-                opened, _ = open_floating_app_window(target_url, args.profile_dir)
+                opened, _ = open_floating_app_window(target_url, args.profile_dir, prefer_tab=use_existing_tab)
             out_json({"ok": True, "kind": "visual", "url": target_url, "method": "upload", "opened": opened})
             return 0
+        if use_existing_tab and args.engine == "lens":
+            ok_tab, _ = open_google_lens_via_browser_tab(crop_png, hl=hl)
+            if ok_tab:
+                out_json({
+                    "ok": True,
+                    "kind": "visual",
+                    "url": _visual_search_url(args.engine, hl, ""),
+                    "method": "direct_tab",
+                    "opened": True,
+                })
+                return 0
         copied = copy_image_to_clipboard(crop_png) if args.allow_clipboard else False
         target_url = _visual_search_url(args.engine, hl, "")
         opened = False
         browser_kind = ""
         if args.profile_dir:
-            opened, browser_kind = open_floating_app_window(target_url, args.profile_dir, image_path=crop_png)
+            opened, browser_kind = open_floating_app_window(
+                target_url,
+                args.profile_dir,
+                image_path=crop_png,
+                prefer_tab=use_existing_tab,
+            )
         method = "local_auto" if browser_kind == "chromium" else ("clipboard" if copied else "browser")
         out_json({"ok": True, "kind": "visual", "url": target_url, "method": method, "opened": opened})
         return 0
@@ -2023,6 +2399,7 @@ def main():
     p_lp.add_argument("--profile-dir", default="")
     p_lp.add_argument("--allow-upload", action="store_true")
     p_lp.add_argument("--allow-clipboard", action="store_true")
+    p_lp.add_argument("--prefer-tab", action="store_true")
 
     p_lh = sub.add_parser("lens-helper")
     p_lh.add_argument("--wm", default="")
@@ -2032,6 +2409,10 @@ def main():
     p_lh.add_argument("--screen", default="")
     p_lh.add_argument("--existing-ids", default="")
     p_lh.add_argument("--image-path", default="")
+
+    p_lts = sub.add_parser("lens-tab-submit")
+    p_lts.add_argument("--image-path", required=True)
+    p_lts.add_argument("--hl", default="en")
 
     p_cl = sub.add_parser("cleanup")
     p_cl.add_argument("--cache-dir", required=True)
@@ -2062,6 +2443,7 @@ def main():
     p_oa.add_argument("--profile-dir", default="")
     p_oa.add_argument("--sel-cx", type=float, default=-1.0)
     p_oa.add_argument("--screen", default="")
+    p_oa.add_argument("--prefer-tab", action="store_true")
 
     p_pr = sub.add_parser("process")
     p_pr.add_argument("--mode", choices=["ocr", "qr", "search_text", "visual"], required=True)
@@ -2073,6 +2455,7 @@ def main():
     p_pr.add_argument("--profile-dir", default="")
     p_pr.add_argument("--allow-upload", action="store_true")
     p_pr.add_argument("--allow-clipboard", action="store_true")
+    p_pr.add_argument("--prefer-tab", action="store_true")
 
     args = parser.parse_args()
     if args.cmd == "langs":
@@ -2085,6 +2468,8 @@ def main():
         return cmd_lens_popup(args)
     if args.cmd == "lens-helper":
         return cmd_lens_helper(args)
+    if args.cmd == "lens-tab-submit":
+        return cmd_lens_tab_submit(args)
     if args.cmd == "cleanup":
         return cmd_cleanup(args.cache_dir, args.paths)
     if args.cmd == "hotkey-info":
@@ -2096,7 +2481,7 @@ def main():
     if args.cmd == "ocr-crop":
         return cmd_ocr_crop(args)
     if args.cmd == "open-app":
-        return cmd_open_app(args.url, args.profile_dir, sel_cx=args.sel_cx, screen_name=args.screen)
+        return cmd_open_app(args.url, args.profile_dir, sel_cx=args.sel_cx, screen_name=args.screen, prefer_tab=bool(args.prefer_tab))
     if args.cmd == "process":
         return cmd_process_slurp(args)
     return 1

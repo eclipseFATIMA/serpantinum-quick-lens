@@ -312,7 +312,23 @@ SettingsPage {
         }
     }
 
-    // --- 6. Temporary auto-upload ---
+    // --- 6. Open in existing browser tab ---
+    SettingsRow {
+        Layout.fillWidth: true
+        searchable: false
+        wrapText: true
+        bottomSpacing: 0
+        title: root._t("settings.openInBrowserTab", "Open in browser tab")
+        description: root._t("settings.openInBrowserTabDesc", "If a browser is already open, open search results in a new tab instead of a separate floating window. Falls back to the floating window when no browser is running.")
+
+        PluginSwitch {
+            plugin: root.plugin
+            settingKey: "openInBrowserTab"
+            defaultValue: false
+        }
+    }
+
+    // --- 7. Temporary auto-upload ---
     SettingsRow {
         Layout.fillWidth: true
         searchable: false

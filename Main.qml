@@ -21,6 +21,7 @@ PluginMain {
         return ["lens", "yandex", "bing"].indexOf(e) >= 0 ? e : "lens";
     }
     readonly property bool visualUpload: plugin ? !!plugin.setting("visualUpload", false) : false
+    readonly property bool openInBrowserTab: plugin ? !!plugin.setting("openInBrowserTab", false) : false
     readonly property string textSearchEngine: {
         var e = plugin ? String(plugin.setting("textSearchEngine", "google") || "google") : "google";
         return ["google", "duckduckgo", "yandex"].indexOf(e) >= 0 ? e : "google";
@@ -208,6 +209,7 @@ PluginMain {
             var argv = ["python3", _backendPath(), "open-app", url, "--profile-dir", _cacheDir() + "/lens-profile"];
             if (typeof selCx === "number" && selCx >= 0 && selCx <= 1) argv.push("--sel-cx", String(selCx));
             if (screenName) argv.push("--screen", String(screenName));
+            if (openInBrowserTab) argv.push("--prefer-tab");
             plugin.exec(argv, null);
         } else {
             plugin.openUrl(url);
@@ -343,6 +345,7 @@ PluginMain {
             ];
             if (visualUpload && canNetwork && hasZbar) argv.push("--allow-upload");
             if (canClipboard) argv.push("--allow-clipboard");
+            if (openInBrowserTab) argv.push("--prefer-tab");
         } else {
             argv = [
                 "python3", _backendPath(), "ocr-crop",
@@ -649,6 +652,7 @@ PluginMain {
         if (_cacheDir() !== "") argv.push("--cache-dir", _cacheDir());
         if (mode === "visual" && visualUpload && canNetwork && hasZbar) argv.push("--allow-upload");
         if (canClipboard) argv.push("--allow-clipboard");
+        if (openInBrowserTab) argv.push("--prefer-tab");
 
         plugin.exec(argv, function(code, stdout) {
             if (_unloading) return;

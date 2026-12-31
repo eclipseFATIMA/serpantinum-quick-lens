@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "eclipsefatima.quick-lens",
   "name": "@name",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "@description",
   "authors": [
     "eclipsefatima"
@@ -26,7 +26,8 @@
     { "name": "ffmpeg", "optional": true },
     { "name": "slurp", "optional": true },
     { "name": "zbarimg", "optional": true },
-    { "name": "chromium", "optional": true }
+    { "name": "chromium", "optional": true },
+    { "name": "xdg-open", "optional": true }
   ],
   "contributes": {
     "barModules": [
